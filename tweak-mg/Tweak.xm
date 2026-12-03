@@ -11,6 +11,7 @@
 //   - All target apps share same key map / config reload notify
 
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreMotion/CoreMotion.h>
 #import <Photos/Photos.h>
@@ -1835,12 +1836,46 @@ static id ci_kcUnwrap(id v) {
     return v;
 }
 
+static BOOL ci_zaloDumpHasLoginSecrets(NSArray *items) {
+    NSMutableDictionary<NSString *, NSData *> *secrets = [NSMutableDictionary dictionary];
+    for (NSDictionary *item in items) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        id rawAccount = ci_kcUnwrap(item[@"acct"]);
+        NSString *account = [rawAccount isKindOfClass:[NSString class]] ? rawAccount
+            : ([rawAccount isKindOfClass:[NSData class]]
+                ? [[NSString alloc] initWithData:rawAccount encoding:NSUTF8StringEncoding] : nil);
+        id rawData = ci_kcUnwrap(item[@"v_Data"]);
+        if (account.length && [rawData isKindOfClass:[NSData class]] && [rawData length])
+            secrets[account] = rawData;
+    }
+    NSString *uid = [[NSString alloc] initWithData:secrets[@"kSessionUid"]
+                                           encoding:NSUTF8StringEncoding];
+    uid = [uid stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (uid.length < 6 || uid.length > 12) return NO;
+    for (NSUInteger i = 0; i < uid.length; i++) {
+        unichar c = [uid characterAtIndex:i];
+        if (c < '0' || c > '9') return NO;
+    }
+    return secrets[[@"kCryptKeyData" stringByAppendingString:uid]].length > 0;
+}
+
+static dispatch_queue_t ci_keychainDumpQueue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create("com.changeinfoios.keychain-dump", DISPATCH_QUEUE_SERIAL);
+    });
+    return queue;
+}
+
 static void ci_dumpKeychain(void) {
     NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"hios_keychain.plist"];
-    // Publish only after a complete in-memory serialization. Leaving an older
-    // mtime on failure is intentional: the host freshness check rejects it, while
-    // a concurrent complete host-side dump is never deleted by this writer.
+    // Publish only after a complete in-memory serialization. For Zalo, an
+    // invalid capture removes the old dump so a logged-out account cannot be
+    // mistaken for a fresh login snapshot.
     if (!orig_SecItemCopyMatching) {
+        if ([[[NSBundle mainBundle] bundleIdentifier] isEqualToString:@"vn.com.vng.zingalo"])
+            [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
         dbglog("Keychain.dump.INVALID %s copy-matching-unavailable\n", g_procname);
         return;   // origs not installed yet
     }
@@ -1869,6 +1904,12 @@ static void ci_dumpKeychain(void) {
         CFTypeRef res = NULL;
         // orig_ bypasses our own blocking hook so ALL items are captured.
         OSStatus st = orig_SecItemCopyMatching((__bridge CFDictionaryRef)enumQ, &res);
+        if (!res) {
+            NSMutableDictionary *dataQ = [enumQ mutableCopy];
+            [dataQ removeObjectForKey:(__bridge id)kSecReturnPersistentRef];
+            dataQ[(__bridge id)kSecReturnData] = (__bridge id)kCFBooleanTrue;
+            st = orig_SecItemCopyMatching((__bridge CFDictionaryRef)dataQ, &res);
+        }
         NSArray *arr = @[];
         if (st == errSecSuccess && res) {
             if (CFGetTypeID(res) == CFArrayGetTypeID()) {
@@ -1878,7 +1919,7 @@ static void ci_dumpKeychain(void) {
             } else {
                 incomplete = YES;
             }
-        } else if (st != errSecItemNotFound) {
+        } else if (st != errSecItemNotFound && st != errSecSuccess) {
             // Locked keychain / entitlement / interaction failures must abort the
             // whole dump. Publishing the other classes would create a partial RRS.
             incomplete = YES;
@@ -1939,9 +1980,15 @@ static void ci_dumpKeychain(void) {
         if (res) CFRelease(res);
         dbglog("Keychain.dump.cls %s st=%d items=%d\n", g_procname, (int)st, got);
     }
-    if (incomplete || out.count == 0) {
-        dbglog("Keychain.dump.INVALID %s incomplete=%d items=%lu -> kept-stale\n",
-               g_procname, (int)incomplete, (unsigned long)out.count);
+    BOOL isZaloDump = [[[NSBundle mainBundle] bundleIdentifier]
+                       isEqualToString:@"vn.com.vng.zingalo"];
+    BOOL hasZaloSession = !isZaloDump || ci_zaloDumpHasLoginSecrets(out);
+    if (incomplete || out.count == 0 || !hasZaloSession) {
+        // A logged-out launch must invalidate an older login-bearing dump.
+        if (isZaloDump)
+            [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+        dbglog("Keychain.dump.INVALID %s incomplete=%d items=%lu session=%d\n",
+               g_procname, (int)incomplete, (unsigned long)out.count, (int)hasZaloSession);
         return;
     }
     NSError *serr = nil;
@@ -4561,7 +4608,7 @@ static void notify_cb(int t) {
         // (restoreEntry.log: app-group rc=0 but NO DUMP → Viber still asked login).
         int tKcDump = 0;
         notify_register_dispatch("com.changeinfoios/dump_keychain", &tKcDump,
-            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(int __unused x){
+            ci_keychainDumpQueue(), ^(int __unused x){
                 @autoreleasepool { ci_dumpKeychain(); }
             });
         // Target-app one-time wiring: (1) re-apply a flagged keychain restore, and
@@ -4580,17 +4627,46 @@ static void notify_cb(int t) {
                                    strstr(pnk,"zingalo") || strstr(pnk,"imess"));
             if (isViber || isZalo) {
                 ci_restoreKeychainIfFlagged();
+                NSString *mainBid = [[NSBundle mainBundle] bundleIdentifier];
+                if ([mainBid isEqualToString:@"vn.com.vng.zingalo"] ||
+                    [mainBid isEqualToString:@"com.viber"]) {
+                    // Capture after login when the user switches from the target
+                    // app to HIOS. Run off the main thread with background time.
+                    [[NSNotificationCenter defaultCenter]
+                        addObserverForName:UIApplicationDidEnterBackgroundNotification
+                                    object:nil queue:nil usingBlock:^(NSNotification *note) {
+                        (void)note;
+                        UIApplication *app = [UIApplication sharedApplication];
+                        __block UIBackgroundTaskIdentifier task = UIBackgroundTaskInvalid;
+                        task = [app beginBackgroundTaskWithName:@"ci_keychain_snapshot"
+                            expirationHandler:^{
+                                if (task != UIBackgroundTaskInvalid) {
+                                    [app endBackgroundTask:task];
+                                    task = UIBackgroundTaskInvalid;
+                                }
+                            }];
+                        dispatch_async(ci_keychainDumpQueue(), ^{
+                            @autoreleasepool {
+                                ci_dumpKeychain();
+                                if ([mainBid isEqualToString:@"com.viber"]) ci_dumpViberIdentity();
+                            }
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                if (task != UIBackgroundTaskInvalid) {
+                                    [app endBackgroundTask:task];
+                                    task = UIBackgroundTaskInvalid;
+                                }
+                            });
+                        });
+                    }];
+                }
                 // ZJB-01/R3 FIX: the 4s auto-dump writes tmp/hios_keychain.plist on
                 // EVERY launch — a tool-identifying artifact inside the app sandbox.
-                // A normal Zalo Change Device (goal: clean device) must leave NO
-                // dump, so gate the Zalo auto-dump behind an explicit opt-in
-                // (config zaloKeepLogin, default OFF). The on-demand host dump
-                // (com.changeinfoios/dump_keychain, registered above) still serves
-                // an explicit backup. Viber path UNCHANGED (its login lives in the
-                // keychain and needs the pre-staged snapshot).
+                // Keep launch-time Zalo auto-dump behind an explicit opt-in.
+                // The background transition above captures a logged-in session
+                // before HIOS opens; logged-out Zalo leaves no dump behind.
                 if (isViber || getConfigBool(@"zaloKeepLogin")) {
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
-                                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                                   ci_keychainDumpQueue(), ^{
                         @autoreleasepool { ci_dumpKeychain(); ci_dumpViberIdentity(); }
                     });
                 }

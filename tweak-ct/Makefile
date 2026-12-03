@@ -1,4 +1,4 @@
-PACKAGE_VERSION = 0.5.12-beta
+PACKAGE_VERSION = 0.5.13-beta
 ARCHS = arm64 arm64e
 TARGET := iphone:clang:16.5:15.0
 

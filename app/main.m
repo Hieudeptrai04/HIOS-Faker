@@ -5,6 +5,7 @@
 #import <Contacts/Contacts.h>
 #import <objc/runtime.h>
 #import <sys/stat.h>
+#import <time.h>
 #import <sys/wait.h>
 #import <sys/types.h>
 #import <spawn.h>
@@ -70,7 +71,7 @@ static NSString *const kNotifyReload   = @"com.changeinfoios/ReloadPrefs";
 
 static int ci_run(const char *cmd); // defined below, forward decl for CIConfigManager.save shell-mirror
 
-static NSString *const kAppVersion = @"0.5.12-beta";
+static NSString *const kAppVersion = @"0.5.13-beta";
 static NSString *gLastRRSCreateFailure = nil;
 
 static NSString *CILocalConfigPath(void) {
@@ -3451,6 +3452,17 @@ static NSDictionary *ci_hostDumpKeychainForBundle(NSString *bundleID, NSString *
                                      (__bridge id)kSecAttrSynchronizable: (__bridge id)kSecAttrSynchronizableAny };
             CFTypeRef res = NULL;
             OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)enumQ, &res);
+            // Some Security implementations return success with a NULL result for
+            // attributes+persistent-ref. Retry a data-bearing query first.
+            if (!res) {
+                NSMutableDictionary *dataQ = [enumQ mutableCopy];
+                [dataQ removeObjectForKey:(__bridge id)kSecReturnPersistentRef];
+                dataQ[(__bridge id)kSecReturnData] = (__bridge id)kCFBooleanTrue;
+                OSStatus firstStatus = st;
+                st = SecItemCopyMatching((__bridge CFDictionaryRef)dataQ, &res);
+                [statuses addObject:[NSString stringWithFormat:@"%@/%@-fallback=%d(first=%d)",
+                                     grp, isGenp ? @"genp" : @"other", (int)st, (int)firstStatus]];
+            }
             [statuses addObject:[NSString stringWithFormat:@"%@/%@=%d",
                                  grp, isGenp ? @"genp" : @"other", (int)st]];
             NSArray *arr = @[];
@@ -3460,7 +3472,7 @@ static NSDictionary *ci_hostDumpKeychainForBundle(NSString *bundleID, NSString *
                 } else if (CFGetTypeID(res) == CFDictionaryGetTypeID()) {
                     arr = @[ (__bridge id)res ];
                 }
-            } else if (st != errSecItemNotFound) {
+            } else if (st != errSecItemNotFound && st != errSecSuccess) {
                 // (Item 6) Best-effort for the non-mandatory classes. Only a
                 // failed genp query is fatal — errors on inet/cert/key/identity
                 // must NOT reject the valid genp items.
@@ -3610,6 +3622,29 @@ static NSArray<NSString *> *ci_missingRequiredRRSKeychainDumps(
     NSMutableSet<NSString *> *valid = [NSMutableSet set];
     NSMutableDictionary<NSString *, NSString *> *hostReasons = [NSMutableDictionary dictionary];
     NSMutableDictionary<NSString *, NSString *> *tweakReasons = [NSMutableDictionary dictionary];
+
+    // The target app writes a login-validated dump when it enters background.
+    // HIOS becomes active just afterward, so accept only a recent snapshot.
+    // A logged-out target removes its previous dump at that transition.
+    time_t now = time(NULL);
+    for (NSString *bid in required) {
+        NSString *dumpPath = dumpPathFor(bid);
+        struct stat info;
+        if (!dumpPath.length || stat(dumpPath.fileSystemRepresentation, &info) != 0) continue;
+        double age = difftime(now, info.st_mtime);
+        if (age < 0 || age > 120) continue;
+        NSString *reason = nil; NSDictionary *meta = nil;
+        if (ci_validateRRSKeychainFile(dumpPath, bid, &reason, &meta)) {
+            [valid addObject:bid];
+            ci_rrsKcDiag([NSString stringWithFormat:
+                @"background bid=%@ fresh_age=%.0f items=%@ OK",
+                bid, age, meta[@"itemCount"] ?: @"-"]);
+        } else {
+            tweakReasons[bid] = reason ?: @"invalid_background_dump";
+            ci_rrsKcDiag([NSString stringWithFormat:
+                @"background bid=%@ fresh_age=%.0f INVALID reason=%@", bid, age, tweakReasons[bid]]);
+        }
+    }
 
     // Host lấy và kiểm tra byte trong RAM trước khi ghi vào container app.
     for (NSString *bid in required) {
@@ -9038,7 +9073,7 @@ didFinishPickingMediaWithInfo:(NSDictionary<UIImagePickerControllerInfoKey,id> *
 
     UIButton *backupBtn = [self _ciActionButton:@"Backup\nApps" color:[CITheme blue]];
     backupBtn.frame = CGRectMake(P+btnW+P, y, btnW, btnH);
-    [backupBtn addTarget:self action:@selector(saveAndReset) forControlEvents:UIControlEventTouchUpInside];
+    [backupBtn addTarget:self action:@selector(backupApps) forControlEvents:UIControlEventTouchUpInside];
     [sv addSubview:backupBtn];
 
     y += btnH + 12;
@@ -10142,9 +10177,9 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
     [self presentViewController:nav animated:YES completion:nil];
 }
 
-- (void)saveAndReset {
-    // Ask for the RRS name FIRST. The name flows into `note` (→ _noteField.text,
-    // read in performRRSBackupLicensed) which is stored on the entry AND used as
+- (void)backupApps {
+    // Ask for the RRS name FIRST. The name flows into `note` via _noteField,
+    // which is stored on the entry AND used as
     // the exported .rrs filename + carried in its meta (ci_metaFromEntry/ci_portableFileName).
     UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Tên bản lưu (RRS)"
         message:@"Đặt tên để dễ tìm khi xuất/nhập (vd: tên khách + SĐT). Để trống = tự đặt."
@@ -10264,7 +10299,7 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
                 (unsigned long)[[out componentsSeparatedByString:@"\n--- "] count] - 1]];
 }
 
-// LICENSE GATE for Change Device. Requirement: key hết hạn → KHÔNG change
+// LICENSE GATE for backup and Change Device. Requirement: key hết hạn → KHÔNG change
 // được + văng ra Login. Cached check is instant; then a fresh online recheck
 // catches server-side revoke before doing any destructive work.
 - (void)performRRSBackup:(BOOL)backup {
@@ -10287,8 +10322,61 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
                     if ([del respondsToSelector:@selector(showLogin)]) [del performSelector:@selector(showLogin)];
                     return;
                 }
-                [self performRRSBackupLicensed:backup];
+                if (backup) [self performRRSBackupOnlyLicensed];
+                else [self performRRSBackupLicensed:NO];
             }];
+        });
+    });
+}
+
+// The blue Backup button only creates a verified snapshot. It never changes
+// identities, terminates target apps, or wipes their containers.
+- (void)performRRSBackupOnlyLicensed {
+    NSMutableArray<NSString *> *bids = [NSMutableArray array];
+    NSArray *selections = @[ [[CIConfigManager shared] rrsBundles] ?: @[],
+                             [[CIConfigManager shared] targetBundles] ?: @[] ];
+    for (NSArray *group in selections) {
+        for (id raw in group) {
+            if (![raw isKindOfClass:[NSString class]]) continue;
+            NSString *bid = (NSString *)raw;
+            if (!bid.length || ci_isDiagnosticOnlyBundle(bid) || [bids containsObject:bid]) continue;
+            [bids addObject:bid];
+        }
+    }
+    if (bids.count == 0) {
+        [self alert:@"Chưa chọn app để Backup"
+                msg:@"Chọn Zalo hoặc app cần lưu ở mục Backup Apps rồi thử lại."];
+        return;
+    }
+
+    NSString *note = [_noteField.text copy] ?: @"";
+    NSArray<NSString *> *snapshotBids = [bids copy];
+    UIView *hud = [self showHUDWithTitle:@"Đang Backup Apps..."];
+    __block UIBackgroundTaskIdentifier bgTask = UIBackgroundTaskInvalid;
+    bgTask = [[UIApplication sharedApplication] beginBackgroundTaskWithName:@"ci_rrs_backup_only"
+        expirationHandler:^{
+            if (bgTask != UIBackgroundTaskInvalid) {
+                [[UIApplication sharedApplication] endBackgroundTask:bgTask];
+                bgTask = UIBackgroundTaskInvalid;
+            }
+        }];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL ok = [self createRRSForBundles:snapshotBids note:note];
+        NSString *failure = [gLastRRSCreateFailure copy] ?: @"Không tạo được snapshot đầy đủ.";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self dismissHUD:hud completion:^{
+                if (ok) {
+                    [self alert:@"Đã Backup Apps"
+                            msg:@"Snapshot RRS đã lưu. Dữ liệu và danh tính thiết bị hiện tại vẫn nguyên. Kiểm tra trong tab Backups trước khi Change Device."];
+                } else {
+                    [self alert:@"Chưa Backup được"
+                            msg:[NSString stringWithFormat:@"%@\n\nZalo phải đang đăng nhập và còn khóa phiên. Nếu đã mất khóa phiên, cần đăng nhập lại trước khi tạo bản lưu có thể restore đăng nhập.", failure]];
+                }
+            }];
+            if (bgTask != UIBackgroundTaskInvalid) {
+                [[UIApplication sharedApplication] endBackgroundTask:bgTask];
+                bgTask = UIBackgroundTaskInvalid;
+            }
         });
     });
 }
