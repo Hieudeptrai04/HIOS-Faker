@@ -45,6 +45,7 @@ jobs:
           curl -fSL "https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz" -o /tmp/ios-toolchain.tar.xz
           tar -xf /tmp/ios-toolchain.tar.xz -C "$THEOS/toolchain/"
           test -x "$THEOS/toolchain/linux/iphone/bin/clang"
+          echo "$THEOS/toolchain/linux/iphone/bin" >> "$GITHUB_PATH"
           ls -1 "$THEOS/toolchain/linux/iphone/bin" | head -50
       # =================================================================
       # Reusable helper: build a tweak dir + patch install_name + sign
@@ -56,7 +57,7 @@ jobs:
           set -euo pipefail
           DEPLOY_DIR="/var/jb/Library/MobileSubstrate/DynamicLibraries"
           cd tweak-mg
-          make package FINALPACKAGE=1 ARCHS="arm64 arm64e"
+          make package FINALPACKAGE=1 ARCHS=arm64
           DEB=$(ls packages/*.deb | head -1)
           rm -rf /tmp/mg-work
           mkdir -p /tmp/mg-work
@@ -70,7 +71,7 @@ jobs:
           ldid -S "$DYLIB"
           # Convert plist filter to XML format (ellekit-friendly)
           PLIST=$(find /tmp/mg-work -name "*.plist" | grep -v DEBIAN | head -1)
-          [ -n "$PLIST" ] && plutil -convert xml1 "$PLIST"
+          [ -n "$PLIST" ] && grep -q '<plist' "$PLIST"
           rm -f "$DEB"
           dpkg-deb -Zxz -b /tmp/mg-work "$DEB"
           echo "=== tweak-mg ==="
@@ -84,7 +85,7 @@ jobs:
           set -euo pipefail
           DEPLOY_DIR="/var/jb/Library/MobileSubstrate/DynamicLibraries"
           cd tweak-ct
-          make package FINALPACKAGE=1 ARCHS="arm64 arm64e"
+          make package FINALPACKAGE=1 ARCHS=arm64
           DEB=$(ls packages/*.deb | head -1)
           rm -rf /tmp/ct-work
           mkdir -p /tmp/ct-work
@@ -97,7 +98,7 @@ jobs:
           fi
           ldid -S "$DYLIB"
           PLIST=$(find /tmp/ct-work -name "*.plist" | grep -v DEBIAN | head -1)
-          [ -n "$PLIST" ] && plutil -convert xml1 "$PLIST"
+          [ -n "$PLIST" ] && grep -q '<plist' "$PLIST"
           rm -f "$DEB"
           dpkg-deb -Zxz -b /tmp/ct-work "$DEB"
 
