@@ -1676,6 +1676,7 @@ static OSStatus hooked_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *res
         if (acc && CFGetTypeID(acc) == CFStringGetTypeID())
             CFStringGetCString(acc, ab, sizeof(ab), kCFStringEncodingUTF8);
         dbglog("Keychain.block %s acct=%s\n", g_procname, ab);
+        if (result) *result = NULL;
         return errSecItemNotFound;
     }
     // Phase 2 — intercept AppFirstInstallTime check, trả fake date 3-6 tháng trước
@@ -1706,6 +1707,7 @@ static void wipeZaloKeychainFingerprints(BOOL includeFirebase) {
             (__bridge id)kSecClass:           (__bridge id)kSecClassGenericPassword,
             (__bridge id)kSecAttrAccount:     [NSString stringWithUTF8String:kZaloFpAccounts[i]],
             (__bridge id)kSecAttrAccessGroup: kAgrp,
+            (__bridge id)kSecAttrSynchronizable: (__bridge id)kSecAttrSynchronizableAny,
         };
         if (SecItemDelete((__bridge CFDictionaryRef)q) == errSecSuccess) deleted++;
     }
@@ -1715,6 +1717,7 @@ static void wipeZaloKeychainFingerprints(BOOL includeFirebase) {
             (__bridge id)kSecClass:           (__bridge id)kSecClassGenericPassword,
             (__bridge id)kSecAttrService:     @"com.firebase.FIRInstallations.installations",
             (__bridge id)kSecAttrAccessGroup: kAgrp,
+            (__bridge id)kSecAttrSynchronizable: (__bridge id)kSecAttrSynchronizableAny,
         };
         if (SecItemDelete((__bridge CFDictionaryRef)fbq) == errSecSuccess) deleted++;
     }
@@ -1772,16 +1775,44 @@ static void ci_wipeZaloKeychainFull(void) {
     dbglog("wipeFull %s classDeletes=%d\n", g_procname, n);
 }
 
-// LAYER 11 (cont): Block SecItemAdd/SecItemUpdate for device fingerprint keys.
-// SecItemCopyMatching already returns not-found, making Zalo generate a fresh
-// device UUID each launch. Without blocking Add/Update, that fresh UUID gets
-// written to Keychain and persists until the next wipe — adding noise across
-// multiple registrations on the same session. Returning errSecSuccess from Add
-// (without actually storing) keeps Zalo happy without persisting anything.
+// LAYER 11 (cont): Persist the new fingerprint generated after Change Device.
+// The old block returned success without writing. On the next launch the
+// one-shot mask was off, so Zalo could read the old value again. Replace an
+// existing item and verify the bytes before reporting success to the caller.
 typedef OSStatus (*SecItemAdd_t)(CFDictionaryRef, CFTypeRef *);
 typedef OSStatus (*SecItemUpdate_t)(CFDictionaryRef, CFDictionaryRef);
 static SecItemAdd_t    orig_SecItemAdd    = NULL;
 static SecItemUpdate_t orig_SecItemUpdate = NULL;
+
+static NSDictionary *ci_fingerprintItemQuery(CFDictionaryRef attrs) {
+    if (!attrs) return nil;
+    NSDictionary *a = (__bridge NSDictionary *)attrs;
+    id cls = a[(__bridge id)kSecClass];
+    id acct = a[(__bridge id)kSecAttrAccount];
+    if (!cls || !acct) return nil;
+    NSMutableDictionary *q = [@{
+        (__bridge id)kSecClass: cls,
+        (__bridge id)kSecAttrAccount: acct,
+        (__bridge id)kSecAttrSynchronizable: (__bridge id)kSecAttrSynchronizableAny
+    } mutableCopy];
+    id service = a[(__bridge id)kSecAttrService];
+    id group = a[(__bridge id)kSecAttrAccessGroup];
+    if (service) q[(__bridge id)kSecAttrService] = service;
+    if (group) q[(__bridge id)kSecAttrAccessGroup] = group;
+    return q;
+}
+
+static BOOL ci_fingerprintDataMatches(NSDictionary *q, NSData *wanted) {
+    if (!q || !wanted || !orig_SecItemCopyMatching) return NO;
+    NSMutableDictionary *readQ = [q mutableCopy];
+    readQ[(__bridge id)kSecReturnData] = (__bridge id)kCFBooleanTrue;
+    CFTypeRef found = NULL;
+    OSStatus st = orig_SecItemCopyMatching((__bridge CFDictionaryRef)readQ, &found);
+    BOOL ok = st == errSecSuccess && found && CFGetTypeID(found) == CFDataGetTypeID()
+        && [(__bridge NSData *)found isEqualToData:wanted];
+    if (found) CFRelease(found);
+    return ok;
+}
 
 static OSStatus hooked_SecItemAdd(CFDictionaryRef attrs, CFTypeRef *result) {
     if (isZaloFingerprintQuery(attrs)) {
@@ -1789,16 +1820,39 @@ static OSStatus hooked_SecItemAdd(CFDictionaryRef attrs, CFTypeRef *result) {
         char ab[64]; ab[0] = 0;
         if (acc && CFGetTypeID(acc) == CFStringGetTypeID())
             CFStringGetCString(acc, ab, sizeof(ab), kCFStringEncodingUTF8);
-        dbglog("Keychain.blockAdd %s acct=%s\n", g_procname, ab);
-        if (result) *result = NULL;
-        return errSecSuccess; // lie to Zalo — it thinks the store succeeded
+        if (!orig_SecItemAdd) return errSecNotAvailable;
+        OSStatus st = orig_SecItemAdd(attrs, result);
+        if (st == errSecDuplicateItem && orig_SecItemUpdate) {
+            if (result) *result = NULL;
+            NSDictionary *q = ci_fingerprintItemQuery(attrs);
+            NSData *data = ((__bridge NSDictionary *)attrs)[(__bridge id)kSecValueData];
+            if (q && [data isKindOfClass:[NSData class]]) {
+                NSDictionary *change = @{ (__bridge id)kSecValueData: data };
+                st = orig_SecItemUpdate((__bridge CFDictionaryRef)q,
+                                        (__bridge CFDictionaryRef)change);
+            }
+        }
+        NSData *data = ((__bridge NSDictionary *)attrs)[(__bridge id)kSecValueData];
+        if (st == errSecSuccess && [data isKindOfClass:[NSData class]] &&
+            !ci_fingerprintDataMatches(ci_fingerprintItemQuery(attrs), data))
+            st = errSecNotAvailable;
+        dbglog("Keychain.freshAdd %s acct=%s st=%d\n", g_procname, ab, (int)st);
+        if (st != errSecSuccess && result) *result = NULL;
+        return st;
     }
     return orig_SecItemAdd(attrs, result);
 }
 static OSStatus hooked_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrs) {
     if (isZaloFingerprintQuery(query)) {
-        dbglog("Keychain.blockUpdate %s\n", g_procname);
-        return errSecItemNotFound;
+        if (!orig_SecItemUpdate) return errSecNotAvailable;
+        OSStatus st = orig_SecItemUpdate(query, attrs);
+        NSDictionary *change = (__bridge NSDictionary *)attrs;
+        NSData *data = change[(__bridge id)kSecValueData];
+        if (st == errSecSuccess && [data isKindOfClass:[NSData class]] &&
+            !ci_fingerprintDataMatches(ci_fingerprintItemQuery(query), data))
+            st = errSecNotAvailable;
+        dbglog("Keychain.freshUpdate %s st=%d\n", g_procname, (int)st);
+        return st;
     }
     return orig_SecItemUpdate(query, attrs);
 }

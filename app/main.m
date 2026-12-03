@@ -71,7 +71,7 @@ static NSString *const kNotifyReload   = @"com.changeinfoios/ReloadPrefs";
 
 static int ci_run(const char *cmd); // defined below, forward decl for CIConfigManager.save shell-mirror
 
-static NSString *const kAppVersion = @"0.5.14-beta";
+static NSString *const kAppVersion = @"0.5.15-test";
 static NSString *gLastRRSCreateFailure = nil;
 
 static NSString *CILocalConfigPath(void) {
@@ -163,7 +163,7 @@ static NSString *CIRRSDir(void) {
     // SoC profile — cpufamily/cache — to match the faked model, so consistency
     // no longer requires claiming the real model). Optional: turn it ON to claim
     // the real device model for maximum consistency.
-    if (_cfg[@"_ci_hw_lock"]     == nil) { _cfg[@"_ci_hw_lock"]     = @(NO); seeded = YES; }
+    if (_cfg[@"_ci_hw_lock"]     == nil) { _cfg[@"_ci_hw_lock"]     = @(YES); seeded = YES; }
     // 4.3.40: `_ci_reset_location` no longer gates ci_resetAppLocation (hook
     // always runs now), so stop seeding it. If an old mirror still has a `NO`
     // value from 4.3.38, it's simply ignored.
@@ -1556,7 +1556,9 @@ static NSUInteger ci_randomizeIdentities(void) {
     // force the spoofed model to the REAL device model so the hardware profile is
     // genuinely consistent; only the unique IDs (serial/UDID/IMEI/MAC/IDFA) rotate.
     id hwLockObj = [cm objectForKey:@"_ci_hw_lock"];
-    BOOL hwLock = hwLockObj ? [hwLockObj boolValue] : NO;
+    BOOL isZaloTarget = [[cm targetBundles] containsObject:@"vn.com.vng.zingalo"];
+    BOOL hwLock = isZaloTarget || (hwLockObj ? [hwLockObj boolValue] : YES);
+    if (isZaloTarget) [cm setObject:@(YES) forKey:@"_ci_hw_lock"];
     if (hwLock) {
         NSString *realPT = ci_realProductType();
         if (realPT.length) {
@@ -2304,7 +2306,13 @@ static NSUInteger ci_randomizeIdentities(void) {
     // carrier/GPS/locale were e.g. US but the part number stayed VN/A.
     // RegulatoryModelNumber stays model-derived (that is region-independent).
     NSString *finalRegion = [cm stringForKey:@"RegionCode"] ?: @"VN";
-    [cm setObject:ci_randPartNumberForRegion(finalRegion) forKey:@"ModelNumber"];
+    if (hwLock) {
+        // A random part-number prefix is almost never an actual Apple SKU.
+        // With the real model locked, let MobileGestalt supply its real SKU.
+        [cm setObject:nil forKey:@"ModelNumber"];
+    } else {
+        [cm setObject:ci_randPartNumberForRegion(finalRegion) forKey:@"ModelNumber"];
+    }
 
     // Chỉ chuẩn bị hồ sơ trong bộ nhớ. Change Device sẽ ghi và kiểm tra bản
     // mirror sau khi mọi target đã qua preflight, trước khi xóa dữ liệu.
@@ -3788,6 +3796,7 @@ static int ci_hostWipeKeychainForBundle(NSString *bundleID) {
     //    enumeration across all classes (attributes returned use the short names).
     NSMutableSet<NSString *> *groups = [NSMutableSet setWithArray:ci_keychainWipeGroupsForBundle(bundleID)];
     int failures = 0;
+    NSMutableDictionary<NSString *, NSNumber *> *statusCounts = [NSMutableDictionary dictionary];
     for (id cls in classes) {
         NSDictionary *q = @{ (__bridge id)kSecClass:              cls,
                              (__bridge id)kSecMatchLimit:         (__bridge id)kSecMatchLimitAll,
@@ -3805,6 +3814,8 @@ static int ci_hostWipeKeychainForBundle(NSString *bundleID) {
         }
         if (scanStatus != errSecSuccess && scanStatus != errSecItemNotFound) {
             failures++;
+            NSString *key = [NSString stringWithFormat:@"scan:%d", (int)scanStatus];
+            statusCounts[key] = @([statusCounts[key] integerValue] + 1);
             NSLog(@"[ChangeInfoIos] keychain group scan failed: %@ status=%d", bundleID, (int)scanStatus);
         }
         if (res) CFRelease(res);
@@ -3822,6 +3833,8 @@ static int ci_hostWipeKeychainForBundle(NSString *bundleID) {
             if (st == errSecSuccess) classDeletes++;
             if (st != errSecSuccess && st != errSecItemNotFound) {
                 failures++;
+                NSString *key = [NSString stringWithFormat:@"delete:%d", (int)st];
+                statusCounts[key] = @([statusCounts[key] integerValue] + 1);
                 NSLog(@"[ChangeInfoIos] keychain delete failed: %@ group=%@ status=%d",
                       bundleID, g, (int)st);
             }
@@ -3837,6 +3850,8 @@ static int ci_hostWipeKeychainForBundle(NSString *bundleID) {
             if (remaining) CFRelease(remaining);
             if (verifyStatus != errSecItemNotFound) {
                 failures++;
+                NSString *key = [NSString stringWithFormat:@"verify:%d", (int)verifyStatus];
+                statusCounts[key] = @([statusCounts[key] integerValue] + 1);
                 NSLog(@"[ChangeInfoIos] keychain not verified empty: %@ group=%@ status=%d",
                       bundleID, g, (int)verifyStatus);
             }
@@ -3844,8 +3859,8 @@ static int ci_hostWipeKeychainForBundle(NSString *bundleID) {
     }
 
     // 3) Diagnostic log to a file (no syslog on device) — SSH-readable to verify.
-    NSString *line = [NSString stringWithFormat:@"[kcwipe] bid=%@ groups=%lu classDeletes=%d failures=%d :: %@\n",
-                       bundleID, (unsigned long)groups.count, classDeletes, failures,
+    NSString *line = [NSString stringWithFormat:@"[kcwipe] bid=%@ groups=%lu classDeletes=%d failures=%d statuses=%@ :: %@\n",
+                       bundleID, (unsigned long)groups.count, classDeletes, failures, statusCounts,
                       [[groups allObjects] componentsJoinedByString:@" "]];
     NSString *p = @"/var/jb/etc/changeinfoios/kc_wipe.log";
     NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:p];
@@ -10888,7 +10903,7 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
         NSUInteger attempted = 0;     // ITEM 5: display index (advances every iteration)
         NSMutableArray<NSString *> *wipeFailed = [NSMutableArray array];   // CODEX P0-4: "Name (reason)" list
         NSMutableArray<NSString *> *wipedNames = [NSMutableArray array];   // CODEX P0-4: only VERIFIED-wiped apps
-        NSMutableSet<NSString *> *wipedBids = [NSMutableSet set];
+        NSMutableSet<NSString *> *containerWipedBids = [NSMutableSet set];
         // counter + wipeGen (one-shot nonce) were generated + persisted in the pre-wipe
         // staging block above and read back from the mirror, so the container stamps the
         // wipe writes below MATCH the config the tweak will read. (Reused here.)
@@ -10997,10 +11012,11 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
             if (!lastWipeMarkerExact) [rsn addObject:@".ci_last_wipe sai counter / không ghi được"];
             if (!genMarkerExact)      [rsn addObject:@".ci_gen sai (one-shot keychain sẽ KHÔNG chạy)"];
             if (keychainRc < 0)       [rsn addObject:@"keychain chưa xóa/xác minh"];
+            if (subsOK && lastWipeMarkerExact && genMarkerExact)
+                [containerWipedBids addObject:a.bundleID];
             if (subsOK && lastWipeMarkerExact && genMarkerExact && keychainRc >= 0) {
                 wiped++;
                 [wipedNames addObject:(a.name ?: a.bundleID)];
-                [wipedBids addObject:a.bundleID];
             } else {
                 [wipeFailed addObject:[NSString stringWithFormat:@"%@ (%@)",
                     a.name ?: a.bundleID, [rsn componentsJoinedByString:@"; "]]];
@@ -11041,9 +11057,12 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
         // pasteboard changeCount. Apps fingerprint stale state across multiple
         // signal sources; container wipe alone leaves the device clearly
         // identifiable as "the same device that used account X yesterday".
+        // Keychain may require the target's own entitlement on first launch.
+        // Still clear App Group / Firebase for a verified-empty main container;
+        // keep the overall result PARTIAL until keychain is independently verified.
         NSMutableArray<CIAppInfo *> *verifiedTargets = [NSMutableArray array];
         for (CIAppInfo *a in fullTargets)
-            if ([wipedBids containsObject:a.bundleID]) [verifiedTargets addObject:a];
+            if ([containerWipedBids containsObject:a.bundleID]) [verifiedTargets addObject:a];
         ci_wipeCrossAppResidue(verifiedTargets);
 
         // Cross-app wipe dọn App Group/Preferences; tạo firebase.userid mới
