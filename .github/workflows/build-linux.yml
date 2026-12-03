@@ -71,7 +71,8 @@ jobs:
           ldid -S "$DYLIB"
           # Convert plist filter to XML format (ellekit-friendly)
           PLIST=$(find /tmp/mg-work -name "*.plist" | grep -v DEBIAN | head -1)
-          [ -n "$PLIST" ] && grep -q '<plist' "$PLIST"
+          test -n "$PLIST"
+          python3 -c 'import plistlib,sys; p=sys.argv[1]; data=plistlib.load(open(p,"rb")); plistlib.dump(data,open(p,"wb"),fmt=plistlib.FMT_XML)' "$PLIST"
           rm -f "$DEB"
           dpkg-deb -Zxz -b /tmp/mg-work "$DEB"
           echo "=== tweak-mg ==="
@@ -98,7 +99,8 @@ jobs:
           fi
           ldid -S "$DYLIB"
           PLIST=$(find /tmp/ct-work -name "*.plist" | grep -v DEBIAN | head -1)
-          [ -n "$PLIST" ] && grep -q '<plist' "$PLIST"
+          test -n "$PLIST"
+          python3 -c 'import plistlib,sys; p=sys.argv[1]; data=plistlib.load(open(p,"rb")); plistlib.dump(data,open(p,"wb"),fmt=plistlib.FMT_XML)' "$PLIST"
           rm -f "$DEB"
           dpkg-deb -Zxz -b /tmp/ct-work "$DEB"
 
