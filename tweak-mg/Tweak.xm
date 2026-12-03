@@ -1887,6 +1887,7 @@ static void ci_dumpKeychain(void) {
     NSMutableArray *out = [NSMutableArray array];
     BOOL incomplete = NO;
     for (id cls in classes) {
+        BOOL isGenp = [cls isEqual:(__bridge id)kSecClassGenericPassword];
         // Step 1: ENUMERATE attributes only (NO bulk data), INCLUDING iCloud-
         // synchronizable items. The old single "attributes+data+MatchLimitAll"
         // query returned 0 for Viber for two reasons: (a) that combo fails
@@ -1917,17 +1918,17 @@ static void ci_dumpKeychain(void) {
             } else if (CFGetTypeID(res) == CFDictionaryGetTypeID()) {
                 arr = @[ (__bridge id)res ];
             } else {
-                incomplete = YES;
+                if (isGenp) incomplete = YES;
             }
         } else if (st != errSecItemNotFound && st != errSecSuccess) {
-            // Locked keychain / entitlement / interaction failures must abort the
-            // whole dump. Publishing the other classes would create a partial RRS.
-            incomplete = YES;
+            // Only generic passwords carry the mandatory Zalo/Viber login keys.
+            // An unreadable optional class must not discard readable passwords.
+            if (isGenp) incomplete = YES;
         }
         int got = 0;
         for (id itd in arr) {
             if (![itd isKindOfClass:[NSDictionary class]]) {
-                incomplete = YES;
+                if (isGenp) incomplete = YES;
                 continue;
             }
             NSDictionary *it = (NSDictionary *)itd;
@@ -1969,7 +1970,7 @@ static void ci_dumpKeychain(void) {
                 if (dref) CFRelease(dref);
             }
             if (passwordItem && !ser[@"v_Data"]) {
-                incomplete = YES;
+                if (isGenp) incomplete = YES;
                 dbglog("Keychain.dump.INVALID %s class=%s missing-data\n", g_procname,
                        [[cls description] UTF8String]);
                 continue;
