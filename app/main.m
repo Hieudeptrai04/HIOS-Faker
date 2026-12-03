@@ -70,7 +70,7 @@ static NSString *const kNotifyReload   = @"com.changeinfoios/ReloadPrefs";
 
 static int ci_run(const char *cmd); // defined below, forward decl for CIConfigManager.save shell-mirror
 
-static NSString *const kAppVersion = @"0.5.11-beta";
+static NSString *const kAppVersion = @"0.5.12-beta";
 static NSString *gLastRRSCreateFailure = nil;
 
 static NSString *CILocalConfigPath(void) {
@@ -3171,7 +3171,9 @@ static void ci_rrsKcDiag(NSString *line) {
     static NSString *path;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSString *dir = @"/var/jb/etc/changeinfoios";
+        // Ghi trong container của HIOS: app có quyền đọc lại chắc chắn, kể cả
+        // khi sandbox từ chối ghi trực tiếp vào /var/jb/etc/changeinfoios.
+        NSString *dir = [CILocalConfigPath() stringByDeletingLastPathComponent];
         [[NSFileManager defaultManager] createDirectoryAtPath:dir
             withIntermediateDirectories:YES attributes:nil error:nil];
         path = [dir stringByAppendingPathComponent:@"rrs_keychain_diag.log"];
@@ -3479,11 +3481,23 @@ static NSDictionary *ci_hostDumpKeychainForBundle(NSString *bundleID, NSString *
                 id pref = it[@"v_PersistentRef"] ?: it[@"persistref"];
                 if (pref) {
                     NSDictionary *dq = @{ (__bridge id)kSecValuePersistentRef: pref,
-                                          (__bridge id)kSecReturnData:          (__bridge id)kCFBooleanTrue };
+                                          (__bridge id)kSecReturnData: (__bridge id)kCFBooleanTrue };
                     CFTypeRef dref = NULL;
                     OSStatus dst = SecItemCopyMatching((__bridge CFDictionaryRef)dq, &dref);
+                    if (dst == errSecItemNotFound) {
+                        if (dref) { CFRelease(dref); dref = NULL; }
+                        NSDictionary *syncQ = @{ (__bridge id)kSecValuePersistentRef: pref,
+                                                 (__bridge id)kSecAttrSynchronizable: (__bridge id)kSecAttrSynchronizableAny,
+                                                 (__bridge id)kSecReturnData: (__bridge id)kCFBooleanTrue };
+                        dst = SecItemCopyMatching((__bridge CFDictionaryRef)syncQ, &dref);
+                    }
                     if (dst == errSecSuccess && dref && CFGetTypeID(dref) == CFDataGetTypeID())
                         ser[@"v_Data"] = ci_hostKcWrap((__bridge NSData *)dref);
+                    if (isGenp && !ser[@"v_Data"]) {
+                        [statuses addObject:[NSString stringWithFormat:@"%@/data=%d", grp, (int)dst]];
+                        NSLog(@"[ChangeInfoIos] host kc data query failed grp=%@ status=%d",
+                              grp, (int)dst);
+                    }
                     if (dref) CFRelease(dref);
                 }
                 BOOL passwordItem = [cls isEqual:(__bridge id)kSecClassGenericPassword] ||
@@ -3594,6 +3608,8 @@ static NSArray<NSString *> *ci_missingRequiredRRSKeychainDumps(
     };
 
     NSMutableSet<NSString *> *valid = [NSMutableSet set];
+    NSMutableDictionary<NSString *, NSString *> *hostReasons = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSString *> *tweakReasons = [NSMutableDictionary dictionary];
 
     // Host lấy và kiểm tra byte trong RAM trước khi ghi vào container app.
     for (NSString *bid in required) {
@@ -3601,6 +3617,8 @@ static NSArray<NSString *> *ci_missingRequiredRRSKeychainDumps(
         NSString *container = containers[bid];
         if (!container.length) {
             ci_rrsKcDiag([NSString stringWithFormat:@"host bid=%@ SKIP no-container", bid]);
+            hostReasons[bid] = @"no_live_container";
+            tweakReasons[bid] = @"no_live_container";
             continue;
         }
         NSDictionary *r = ci_hostDumpKeychainForBundle(bid, container);
@@ -3609,6 +3627,7 @@ static NSArray<NSString *> *ci_missingRequiredRRSKeychainDumps(
             @"host bid=%@ items=%@ genpOK=%@ published=%d reason=%@ statuses=%@",
             bid, r[@"itemCount"], r[@"genpOK"], (int)published, r[@"reason"], r[@"statuses"]]);
         if (published) [valid addObject:bid];   // bytes already semantic-validated in RAM
+        else hostReasons[bid] = r[@"reason"] ?: @"host_dump_failed";
     }
 
     // Nếu host không đọc được, nhờ tweak ghi dump mới. Marker loại dump cũ.
@@ -3621,7 +3640,7 @@ static NSArray<NSString *> *ci_missingRequiredRRSKeychainDumps(
         if ([[@"" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:marker atomically:YES]) {
             markers[bid] = marker;
             [pending addObject:bid];
-        }
+        } else tweakReasons[bid] = @"marker_write_failed";
     }
 
     if (pending.count) {
@@ -3640,10 +3659,12 @@ static NSArray<NSString *> *ci_missingRequiredRRSKeychainDumps(
                     ci_validateRRSKeychainFile(dumpPath, bid, &reason, &meta);
                 if (semanticOK && fresh) {
                     [valid addObject:bid];
+                    [tweakReasons removeObjectForKey:bid];
                     ci_rrsKcDiag([NSString stringWithFormat:
                         @"poll bid=%@ retry=%d OK fresh=1 items=%@",
                         bid, retry, meta[@"itemCount"] ?: @"-"]);
                 } else {
+                    tweakReasons[bid] = fresh ? (reason ?: @"invalid_dump") : @"no_fresh_dump";
                     [stillPending addObject:bid];
                 }
             }
@@ -3656,8 +3677,12 @@ static NSArray<NSString *> *ci_missingRequiredRRSKeychainDumps(
 
     // Chỉ nhận dump mới của host hoặc dump tweak ghi sau marker.
     NSMutableArray<NSString *> *missing = [NSMutableArray array];
-    for (NSString *bid in required)
-        if (![valid containsObject:bid]) [missing addObject:bid];
+    for (NSString *bid in required) {
+        if ([valid containsObject:bid]) continue;
+        NSString *detail = [NSString stringWithFormat:@"host=%@, tweak=%@",
+            hostReasons[bid] ?: @"unknown", tweakReasons[bid] ?: @"not_started"];
+        [missing addObject:[NSString stringWithFormat:@"%@ (%@)", bid, detail]];
+    }
 
     ci_rrsKcDiag([NSString stringWithFormat:@"FINAL required=%@ valid=%@ missing=%@",
         required, valid.allObjects, missing]);
@@ -10163,6 +10188,9 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
         @"/var/jb/etc/changeinfoios/v3_mg_loaded.txt",
         @"/var/jb/etc/changeinfoios/v3_ct_loaded.txt",
         @"/var/jb/etc/changeinfoios/kc_wipe.log",
+        @"/var/jb/etc/changeinfoios/rrs_keychain_diag.log",
+        [[CILocalConfigPath() stringByDeletingLastPathComponent]
+            stringByAppendingPathComponent:@"rrs_keychain_diag.log"],
     ];
     for (NSString *p in toolLogs) {
         NSString *s = [NSString stringWithContentsOfFile:p
@@ -10567,7 +10595,7 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
                     [self dismissHUD:hud completion:^{
                         [self alert:@"Chưa Reset dữ liệu"
                                 msg:[NSString stringWithFormat:
-                                     @"%@\n\nDữ liệu gốc chưa bị Reset. Nếu vừa mở Viber, chờ vài giây rồi thử lại.",
+                                     @"%@\n\nDữ liệu gốc chưa bị Reset. Xem Copy Log Debug để biết trạng thái keychain; mở app cần lưu rồi thử lại khi app đã chạy ổn định.",
                                      failureReason]];
                     }];
                 });

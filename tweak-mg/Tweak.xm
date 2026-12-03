@@ -1906,18 +1906,27 @@ static void ci_dumpKeychain(void) {
             // (which made acct/svce matching unreliable), and per-item read avoids
             // the bulk-ReturnData failure. None of Viber's items are biometric
             // (all ck/cku/aku), so this never prompts / never hangs.
+            BOOL passwordItem = [cls isEqual:(__bridge id)kSecClassGenericPassword] ||
+                                [cls isEqual:(__bridge id)kSecClassInternetPassword];
             id pref = it[@"v_PersistentRef"] ?: it[@"persistref"];
             if (pref) {
                 NSDictionary *dq = @{ (__bridge id)kSecValuePersistentRef: pref,
-                                      (__bridge id)kSecReturnData:          (__bridge id)kCFBooleanTrue };
+                                      (__bridge id)kSecReturnData: (__bridge id)kCFBooleanTrue };
                 CFTypeRef dref = NULL;
                 OSStatus dst = orig_SecItemCopyMatching((__bridge CFDictionaryRef)dq, &dref);
+                if (dst == errSecItemNotFound) {
+                    if (dref) { CFRelease(dref); dref = NULL; }
+                    NSDictionary *syncQ = @{ (__bridge id)kSecValuePersistentRef: pref,
+                                             (__bridge id)kSecAttrSynchronizable: (__bridge id)kSecAttrSynchronizableAny,
+                                             (__bridge id)kSecReturnData: (__bridge id)kCFBooleanTrue };
+                    dst = orig_SecItemCopyMatching((__bridge CFDictionaryRef)syncQ, &dref);
+                }
                 if (dst == errSecSuccess && dref && CFGetTypeID(dref) == CFDataGetTypeID())
                     ser[@"v_Data"] = ci_kcWrap((__bridge NSData *)dref);
+                if (passwordItem && !ser[@"v_Data"])
+                    dbglog("Keychain.dump.data-failed %s status=%d\n", g_procname, (int)dst);
                 if (dref) CFRelease(dref);
             }
-            BOOL passwordItem = [cls isEqual:(__bridge id)kSecClassGenericPassword] ||
-                                [cls isEqual:(__bridge id)kSecClassInternetPassword];
             if (passwordItem && !ser[@"v_Data"]) {
                 incomplete = YES;
                 dbglog("Keychain.dump.INVALID %s class=%s missing-data\n", g_procname,
