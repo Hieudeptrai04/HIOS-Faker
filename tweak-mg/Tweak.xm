@@ -1612,19 +1612,32 @@ static SecItemCopyMatching_t orig_SecItemCopyMatching = NULL;
 // register (a real Change Device this session) — NOT by the restore path. Gates the
 // keychain device-id block below so restores/normal launches are untouched.
 static int g_freshRegisterWipe = 0;
+static pthread_mutex_t g_freshKeychainMu = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableSet<NSString *> *g_freshPersistedAccounts = nil;
+
+static BOOL ci_freshAccountPersisted(NSString *account) {
+    pthread_mutex_lock(&g_freshKeychainMu);
+    BOOL found = [g_freshPersistedAccounts containsObject:account];
+    pthread_mutex_unlock(&g_freshKeychainMu);
+    return found;
+}
+
+static void ci_markFreshAccountPersisted(NSString *account) {
+    if (!account.length) return;
+    pthread_mutex_lock(&g_freshKeychainMu);
+    if (!g_freshPersistedAccounts) g_freshPersistedAccounts = [NSMutableSet new];
+    [g_freshPersistedAccounts addObject:account];
+    pthread_mutex_unlock(&g_freshKeychainMu);
+}
 
 // RE-ENABLED 4.3.30, but GATED to the fresh-register window. WHY re-enabled:
 // live keychain-2.db proved the one-shot SecItemDelete does NOT actually remove
 // Zalo's device-id items (12 shared + 2 ext group SURVIVE — cdat unchanged, from
 // both the in-app tweak AND the host). So on a fresh register the OLD device id
-// (kZAIDForDevice etc.) is still readable → every account on this phone shares it
-// → VNG correlates → ban. Since we cannot DELETE the item, we make Zalo NOT SEE it
-// during fresh register: return errSecItemNotFound for the device-id accounts so
-// Zalo generates + registers with a brand-new id (uncorrelated). This runs ONLY
-// while g_freshRegisterWipe==1 (a real Change Device this launch); on RRS restore
-// and every normal launch it is 0 → pass through, so a kept/restored account reads
-// its stable device id and stays a trusted device (the reason the old always-on
-// block was disabled). Restore path never sets g_freshRegisterWipe.
+// (kZAIDForDevice etc.) may still be readable. During a fresh Change, report
+// not-found until Zalo writes a replacement. Once the write is verified, reads
+// for that account pass through to the newly stored value in this same launch.
+// The mask is off on RRS restore and normal launches; those keep their ID.
 static BOOL isZaloFingerprintQuery(CFDictionaryRef query) {
     if (!g_freshRegisterWipe || !query) return NO;
     CFStringRef acc = (CFStringRef)CFDictionaryGetValue(query, kSecAttrAccount);
@@ -1632,7 +1645,8 @@ static BOOL isZaloFingerprintQuery(CFDictionaryRef query) {
     char ab[80]; ab[0] = 0;
     if (!CFStringGetCString(acc, ab, sizeof(ab), kCFStringEncodingUTF8) || !ab[0]) return NO;
     for (int i = 0; kZaloFpAccounts[i]; i++)
-        if (strcmp(ab, kZaloFpAccounts[i]) == 0) return YES;
+        if (strcmp(ab, kZaloFpAccounts[i]) == 0)
+            return !ci_freshAccountPersisted((__bridge NSString *)acc);
     return NO;
 }
 
@@ -1831,6 +1845,8 @@ static OSStatus hooked_SecItemAdd(CFDictionaryRef attrs, CFTypeRef *result) {
         if (st == errSecSuccess && [data isKindOfClass:[NSData class]] &&
             !ci_fingerprintDataMatches(ci_fingerprintItemQuery(attrs), data))
             st = errSecNotAvailable;
+        if (st == errSecSuccess)
+            ci_markFreshAccountPersisted(((__bridge NSDictionary *)attrs)[(__bridge id)kSecAttrAccount]);
         dbglog("Keychain.freshAdd %s acct=%s st=%d\n", g_procname, ab, (int)st);
         if (st != errSecSuccess && result) *result = NULL;
         return st;
@@ -1846,6 +1862,8 @@ static OSStatus hooked_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attr
         if (st == errSecSuccess && [data isKindOfClass:[NSData class]] &&
             !ci_fingerprintDataMatches(ci_fingerprintItemQuery(query), data))
             st = errSecNotAvailable;
+        if (st == errSecSuccess)
+            ci_markFreshAccountPersisted(((__bridge NSDictionary *)query)[(__bridge id)kSecAttrAccount]);
         dbglog("Keychain.freshUpdate %s st=%d\n", g_procname, (int)st);
         return st;
     }
@@ -4034,13 +4052,11 @@ static void ci_runOneShotIfDue(void) {
     // (ci_restoreKeychainIfFlagged) sets g_wipeConsumed but NOT this, so restores
     // still read their stable id.
     g_freshRegisterWipe = 1;
-    // Synchronous FULL keychain sweep FIRST. Runs inside %ctor (or the ReloadPrefs
-    // callback) BEFORE Zalo's own code reads the keychain, so account A's ids are
-    // gone before Zalo can see them — no read/write block required. Full sweep (all
-    // 5 classes, all Zalo access groups) because the read/write blocks that used to
-    // mask non-generic-password / other-group device ids are now gone; a surgical
-    // 10-name delete would let those survive and link A→B. Fast, safe (container was
-    // just rm -rf'd, nothing to preserve on the register path).
+    pthread_mutex_lock(&g_freshKeychainMu);
+    [g_freshPersistedAccounts removeAllObjects];
+    pthread_mutex_unlock(&g_freshKeychainMu);
+    // Sweep all classes before Zalo reads them. The SecItem hooks cover named
+    // fingerprint keys that survive this sweep and verify their replacement.
     ci_wipeZaloKeychainFull();
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     for (int i = 0; kZaloUDKeys[i]; i++) [ud removeObjectForKey:kZaloUDKeys[i]];
