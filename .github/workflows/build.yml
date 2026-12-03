@@ -12,15 +12,13 @@ on:
       - ".github/workflows/build.yml"
 
 permissions:
-  contents: write
-  actions: write
-  pages: write
+  contents: read
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ubuntu-24.04
     env:
-      THEOS: /Users/runner/theos
+      THEOS: /home/runner/theos
       THEOS_PACKAGE_SCHEME: rootless
       SDK_VERSION: "16.5"
       SDK_RELEASE: "master-146e41f"
@@ -33,32 +31,20 @@ jobs:
           : > /tmp/build.log
           echo "=== build log init $(date) sha=${GITHUB_SHA} ===" > /tmp/build.log
 
-      - name: Install ldid + dpkg
+      - name: Install Linux iOS toolchain, Theos and SDK
         run: |
-          exec > >(tee -a /tmp/build.log) 2>&1
-          echo ">>> STEP: Install ldid + dpkg <<<"
-          brew install ldid dpkg
-
-      - name: Cache Theos + SDK
-        id: cache-theos
-        uses: actions/cache@v4
-        with:
-          path: /Users/runner/theos
-          key: theos-v3-sdk${{ env.SDK_VERSION }}-${{ env.SDK_RELEASE }}
-
-      - name: Install Theos + SDK
-        if: steps.cache-theos.outputs.cache-hit != 'true'
-        run: |
-          exec > >(tee -a /tmp/build.log) 2>&1
-          echo ">>> STEP: Install Theos + SDK <<<"
           set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential fakeroot rsync curl perl zip git libxml2 libtinfo6 xz-utils dpkg-dev libplist-utils
           git clone --recursive https://github.com/theos/theos.git "$THEOS"
-          mkdir -p "$THEOS/sdks"
+          mkdir -p "$THEOS/sdks" "$THEOS/toolchain"
           curl -fSL "https://github.com/theos/sdks/releases/download/${SDK_RELEASE}/iPhoneOS${SDK_VERSION}.sdk.tar.xz" -o /tmp/sdk.tar.xz
           tar -xf /tmp/sdk.tar.xz -C "$THEOS/sdks/"
-          test -f "$THEOS/makefiles/common.mk"
-          test -d "$THEOS/sdks/iPhoneOS${SDK_VERSION}.sdk"
-
+          curl -fSL "https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz" -o /tmp/ios-toolchain.tar.xz
+          tar -xf /tmp/ios-toolchain.tar.xz -C "$THEOS/toolchain/"
+          test -x "$THEOS/toolchain/linux/iphone/bin/clang"
+          echo "$THEOS/toolchain/linux/iphone/bin" >> "$GITHUB_PATH"
+          ls -1 "$THEOS/toolchain/linux/iphone/bin" | head -50
       # =================================================================
       # Reusable helper: build a tweak dir + patch install_name + sign
       # =================================================================
@@ -69,8 +55,7 @@ jobs:
           set -euo pipefail
           DEPLOY_DIR="/var/jb/Library/MobileSubstrate/DynamicLibraries"
           cd tweak-mg
-          rm -rf packages .theos obj
-          make package FINALPACKAGE=1 ARCHS="arm64 arm64e"
+          make package FINALPACKAGE=1 ARCHS=arm64
           DEB=$(ls packages/*.deb | head -1)
           rm -rf /tmp/mg-work
           mkdir -p /tmp/mg-work
@@ -84,7 +69,8 @@ jobs:
           ldid -S "$DYLIB"
           # Convert plist filter to XML format (ellekit-friendly)
           PLIST=$(find /tmp/mg-work -name "*.plist" | grep -v DEBIAN | head -1)
-          [ -n "$PLIST" ] && plutil -convert xml1 "$PLIST"
+          test -n "$PLIST"
+          python3 -c 'import plistlib,sys; p=sys.argv[1]; data=plistlib.load(open(p,"rb")); plistlib.dump(data,open(p,"wb"),fmt=plistlib.FMT_XML)' "$PLIST"
           rm -f "$DEB"
           dpkg-deb -Zxz -b /tmp/mg-work "$DEB"
           echo "=== tweak-mg ==="
@@ -98,8 +84,7 @@ jobs:
           set -euo pipefail
           DEPLOY_DIR="/var/jb/Library/MobileSubstrate/DynamicLibraries"
           cd tweak-ct
-          rm -rf packages .theos obj
-          make package FINALPACKAGE=1 ARCHS="arm64 arm64e"
+          make package FINALPACKAGE=1 ARCHS=arm64
           DEB=$(ls packages/*.deb | head -1)
           rm -rf /tmp/ct-work
           mkdir -p /tmp/ct-work
@@ -112,7 +97,8 @@ jobs:
           fi
           ldid -S "$DYLIB"
           PLIST=$(find /tmp/ct-work -name "*.plist" | grep -v DEBIAN | head -1)
-          [ -n "$PLIST" ] && plutil -convert xml1 "$PLIST"
+          test -n "$PLIST"
+          python3 -c 'import plistlib,sys; p=sys.argv[1]; data=plistlib.load(open(p,"rb")); plistlib.dump(data,open(p,"wb"),fmt=plistlib.FMT_XML)' "$PLIST"
           rm -f "$DEB"
           dpkg-deb -Zxz -b /tmp/ct-work "$DEB"
 
@@ -122,7 +108,6 @@ jobs:
           echo ">>> STEP: Build host app <<<"
           set -euo pipefail
           cd app
-          rm -rf packages .theos obj
           make package FINALPACKAGE=1 ARCHS=arm64
           ls -lh packages/
 
@@ -241,45 +226,3 @@ jobs:
           name: ChangeInfoIos-v3-combined
           path: out/*.deb
           retention-days: 14
-
-      # NOTE: the gh-pages Sileo deploy step was REMOVED. The customer-facing
-      # Sileo source is the dedicated repo hieudeptrai04.github.io/v3/, which
-      # updates itself from the GitHub Release below (Publish GitHub Release).
-      # We no longer maintain an HIOS-Faker/gh-pages branch.
-
-      - name: Publish GitHub Release
-        if: success() && github.ref == 'refs/heads/v3'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          VERSION=$(grep '^Version:' tweak-mg/control | awk '{print $2}')
-          TAG_VERSION="${VERSION//:/_}"
-          TAG="v3-${TAG_VERSION}-${GITHUB_SHA::7}"
-          gh release create "$TAG" out/*.deb \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "HIOS Faker v3 ${VERSION} (${GITHUB_SHA::7})" \
-            --notes "Automated v3 build from ${GITHUB_SHA}. Device spoof via MobileGestalt+CoreTelephony hooks injected into selected target apps (incl. Zalo) + CT daemons. Install via Sileo or download below."
-
-      # Auto-upload the in-step-captured /tmp/build.log on failure.
-      # Each build step prepends `exec > >(tee -a /tmp/build.log) 2>&1`
-      # so all stdout/stderr lands in that file. We upload it as a
-      # PUBLIC GitHub Release asset — anonymous curl can fetch.
-      - name: On failure — publish captured build.log
-        if: failure()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set +e
-          ls -la /tmp/build.log 2>&1
-          echo "===== TAIL OF /tmp/build.log ====="
-          tail -200 /tmp/build.log
-          echo "===== END TAIL ====="
-          [ -s /tmp/build.log ] || echo "(empty)" > /tmp/build.log
-          TAG="debug-fail-${GITHUB_SHA::7}-${GITHUB_RUN_ID}"
-          gh release create "$TAG" /tmp/build.log \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "DEBUG fail ${GITHUB_SHA::7} run=${GITHUB_RUN_ID}" \
-            --notes "Auto-uploaded failure log. SHA=${GITHUB_SHA}" \
-            --prerelease || true
-          echo "DEBUG_RELEASE_URL=https://github.com/${GITHUB_REPOSITORY}/releases/tag/$TAG"
