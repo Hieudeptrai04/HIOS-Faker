@@ -1856,7 +1856,17 @@ static BOOL ci_zaloDumpHasLoginSecrets(NSArray *items) {
         unichar c = [uid characterAtIndex:i];
         if (c < '0' || c > '9') return NO;
     }
-    return secrets[[@"kCryptKeyData" stringByAppendingString:uid]].length > 0;
+    if (secrets[[@"kCryptKeyData" stringByAppendingString:uid]].length == 0)
+        return NO;
+    // A reset can leave keychain rows behind while the app container is empty.
+    // Do not turn those rows into a false account backup on a clean device.
+    NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
+    NSString *profile = [docs stringByAppendingPathComponent:@"profile.sqlite"];
+    NSString *chatDir = [[docs stringByAppendingPathComponent:@"chat_dbs"]
+                         stringByAppendingPathComponent:uid];
+    BOOL isDir = NO;
+    return [[NSFileManager defaultManager] fileExistsAtPath:profile] &&
+           [[NSFileManager defaultManager] fileExistsAtPath:chatDir isDirectory:&isDir] && isDir;
 }
 
 static dispatch_queue_t ci_keychainDumpQueue(void) {

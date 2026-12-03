@@ -11368,8 +11368,15 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
     // the tar is created; returning NO makes the caller cancel Reset entirely.
     NSMutableArray<NSString *> *backupContractFailures = [NSMutableArray array];
     for (NSString *bid in b) {
-        if (ci_findDataContainerForBundle(bid).length == 0)
+        NSString *liveContainer = ci_findDataContainerForBundle(bid);
+        if (liveContainer.length == 0)
             [backupContractFailures addObject:[bid stringByAppendingString:@" (không resolve Data live)"]];
+        if ([bid isEqualToString:@"vn.com.vng.zingalo"] && liveContainer.length) {
+            NSString *profile = [[liveContainer stringByAppendingPathComponent:@"Documents/profile.sqlite"]
+                                 stringByReplacingOccurrencesOfString:@"'" withString:@""];
+            if (ci_run([[NSString stringWithFormat:@"test -s '%@'", profile] UTF8String]) != 0)
+                [backupContractFailures addObject:@"Zalo chưa có profile.sqlite đăng nhập trong Data hiện tại"];
+        }
         for (NSString *gid in ci_appGroupIDsForBundle(bid)) {
             NSString *groupPath = ci_findAppGroupContainer(gid);
             if (!groupPath.length) {
