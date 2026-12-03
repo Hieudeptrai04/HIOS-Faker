@@ -70,7 +70,7 @@ static NSString *const kNotifyReload   = @"com.changeinfoios/ReloadPrefs";
 
 static int ci_run(const char *cmd); // defined below, forward decl for CIConfigManager.save shell-mirror
 
-static NSString *const kAppVersion = @"0.5.10-beta";
+static NSString *const kAppVersion = @"0.5.11-beta";
 static NSString *gLastRRSCreateFailure = nil;
 
 static NSString *CILocalConfigPath(void) {
@@ -5720,6 +5720,12 @@ typedef NS_ENUM(NSInteger, CIAppPickerMode) {
     CIAppPickerModeRRS   = 1,  // chọn app lưu RRS
 };
 
+// AIDA64 chỉ đọc thông tin máy fake từ tweak. Reset container của nó không cần
+// thiết cho Change Device, và host không có entitlement xóa keychain của app này.
+static BOOL ci_isDiagnosticOnlyBundle(NSString *bundleID) {
+    return [bundleID isEqualToString:@"com.finalwire.aida64"];
+}
+
 @interface CIAppPickerViewController : UIViewController <UITableViewDelegate, UITableViewDataSource, UISearchBarDelegate>
 @property (nonatomic, assign) CIAppPickerMode mode;
 @end
@@ -5744,6 +5750,8 @@ typedef NS_ENUM(NSInteger, CIAppPickerMode) {
         ? [[CIConfigManager shared] targetBundles]
         : [[CIConfigManager shared] rrsBundles];
     [_selected addObjectsFromArray:saved];
+    if (self.mode == CIAppPickerModeReset)
+        [_selected removeObject:@"com.finalwire.aida64"];
 
     CGFloat W = self.view.bounds.size.width;
 
@@ -5885,8 +5893,13 @@ typedef NS_ENUM(NSInteger, CIAppPickerMode) {
 }
 
 - (void)toggleAll {
-    if (_selected.count == _view.count) [_selected removeAllObjects];
-    else { [_selected removeAllObjects]; for (CIAppInfo *a in _view) [_selected addObject:a.bundleID]; }
+    NSMutableSet<NSString *> *eligible = [NSMutableSet set];
+    for (CIAppInfo *a in _view) {
+        if (self.mode == CIAppPickerModeReset && ci_isDiagnosticOnlyBundle(a.bundleID)) continue;
+        [eligible addObject:a.bundleID];
+    }
+    if (eligible.count && [eligible isSubsetOfSet:_selected]) [_selected minusSet:eligible];
+    else [_selected unionSet:eligible];
     [_table reloadData];
     [self updateSummary];
 }
@@ -5894,6 +5907,8 @@ typedef NS_ENUM(NSInteger, CIAppPickerMode) {
 - (void)cancel { [self dismissViewControllerAnimated:YES completion:nil]; }
 
 - (void)actionTap {
+    if (self.mode == CIAppPickerModeReset)
+        [_selected removeObject:@"com.finalwire.aida64"];
     NSArray *arr = [_selected allObjects];
     if (self.mode == CIAppPickerModeReset) {
         [[CIConfigManager shared] setTargetBundles:arr];
@@ -5939,6 +5954,7 @@ typedef NS_ENUM(NSInteger, CIAppPickerMode) {
 
     CIAppInfo *a = _view[ip.row];
     BOOL selected = [_selected containsObject:a.bundleID];
+    BOOL diagnosticOnly = self.mode == CIAppPickerModeReset && ci_isDiagnosticOnlyBundle(a.bundleID);
 
     CGFloat W = tv.bounds.size.width;
     UIView *card = [[UIView alloc] initWithFrame:CGRectMake(12, 4, W - 24, 68)];
@@ -5967,7 +5983,9 @@ typedef NS_ENUM(NSInteger, CIAppPickerMode) {
 
     UILabel *sub = [[UILabel alloc] initWithFrame:CGRectMake(70, 36, card.bounds.size.width - 70 - 50, 18)];
     sub.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    if (a.containerSize > 1) {
+    if (diagnosticOnly) {
+        sub.text = @"Chỉ kiểm tra model fake • không cần reset";
+    } else if (a.containerSize > 1) {
         sub.text = [NSString stringWithFormat:@"%@  •  %@", a.bundleID, CIBytesString(a.containerSize)];
     } else {
         sub.text = a.bundleID;
@@ -5985,6 +6003,7 @@ typedef NS_ENUM(NSInteger, CIAppPickerMode) {
     check.layer.borderWidth = selected ? 0 : 1.5;
     check.layer.borderColor = [CITheme dim].CGColor;
     check.backgroundColor = selected ? [CITheme orange] : [UIColor clearColor];
+    check.hidden = diagnosticOnly;
     [card addSubview:check];
 
     if (selected) {
@@ -6002,6 +6021,14 @@ typedef NS_ENUM(NSInteger, CIAppPickerMode) {
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
     [tv deselectRowAtIndexPath:ip animated:NO];
     CIAppInfo *a = _view[ip.row];
+    if (self.mode == CIAppPickerModeReset && ci_isDiagnosticOnlyBundle(a.bundleID)) {
+        UIAlertController *note = [UIAlertController alertControllerWithTitle:@"AIDA64 chỉ dùng kiểm tra"
+            message:@"AIDA64 tự hiển thị model fake sau Change Device. Không cần chọn AIDA64 để reset dữ liệu; hãy chọn app cần môi trường mới."
+            preferredStyle:UIAlertControllerStyleAlert];
+        [note addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:note animated:YES completion:nil];
+        return;
+    }
     if ([_selected containsObject:a.bundleID]) [_selected removeObject:a.bundleID];
     else [_selected addObject:a.bundleID];
     [tv reloadRowsAtIndexPaths:@[ip] withRowAnimation:UITableViewRowAnimationNone];
@@ -10247,13 +10274,17 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
     // and the run proceeds with the valid ones (a dropped bid simply isn't targeted).
     NSMutableArray<NSString *> *resetBidsM = [NSMutableArray array];
     for (id b in (rawResetBids ?: @[])) {
+        if ([b isKindOfClass:[NSString class]] && ci_isDiagnosticOnlyBundle((NSString *)b)) {
+            NSLog(@"[ChangeInfoIos] preflight: bỏ AIDA64 khỏi reset; app kiểm tra vẫn nhận model fake từ tweak");
+            continue;
+        }
         if ([b isKindOfClass:[NSString class]] && [(NSString *)b length]) [resetBidsM addObject:b];
         else NSLog(@"[ChangeInfoIos] preflight: dropped invalid targetBundles entry (normalization): %@", b);
     }
     NSArray<NSString *> *resetBids = [resetBidsM copy];
     if (resetBids.count == 0) {
         [self alert:@"Chưa chọn app"
-                msg:@"Danh sách app hợp lệ đang rỗng (chưa chọn, hoặc config hỏng). Vào mục 1 để chọn app cần reset dữ liệu."];
+                msg:@"Chọn app cần reset dữ liệu ở mục 1. AIDA64 chỉ dùng kiểm tra model fake và không cần chọn để Change Device."];
         return;
     }
     // Backup mọi app sắp bị Change; lựa chọn RRS riêng không được bỏ sót acc.
@@ -10452,10 +10483,8 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
     //       no picker tick required, no UI row shown. They're tied to
     //       location + browser cache + WebKit data store which every
     //       Change Device must reset for the spoof to look real.
-    //   (B) Everything else (Zalo / Facebook / TikTok / AIDA / Lirum /
-    //       banking / etc.) — ONLY if user ticked it. v2.6.x force-add
-    //       of AIDA64 / Lirum / DeviceDesign is fully gone — user must
-    //       opt in by ticking.
+    //   (B) App cần reset dữ liệu — ONLY if user ticked it. AIDA64 là app
+    //       kiểm tra spoof, không cần reset và vẫn được tweak inject riêng.
     NSMutableArray<CIAppInfo *> *fullTargets = [targets mutableCopy];
     NSMutableSet<NSString *> *addedBids = [NSMutableSet setWithArray:[targets valueForKey:@"bundleID"]];
 
