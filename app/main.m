@@ -71,7 +71,7 @@ static NSString *const kNotifyReload   = @"com.changeinfoios/ReloadPrefs";
 
 static int ci_run(const char *cmd); // defined below, forward decl for CIConfigManager.save shell-mirror
 
-static NSString *const kAppVersion = @"0.5.13-beta";
+static NSString *const kAppVersion = @"0.5.14-beta";
 static NSString *gLastRRSCreateFailure = nil;
 
 static NSString *CILocalConfigPath(void) {
@@ -3623,16 +3623,16 @@ static NSArray<NSString *> *ci_missingRequiredRRSKeychainDumps(
     NSMutableDictionary<NSString *, NSString *> *hostReasons = [NSMutableDictionary dictionary];
     NSMutableDictionary<NSString *, NSString *> *tweakReasons = [NSMutableDictionary dictionary];
 
-    // The target app writes a login-validated dump when it enters background.
-    // HIOS becomes active just afterward, so accept only a recent snapshot.
-    // A logged-out target removes its previous dump at that transition.
+    // The target app writes a login-validated dump when it leaves the foreground.
+    // Accept a recent validated snapshot while the user names/selects apps in
+    // HIOS. A logged-out target removes its previous dump on launch/resign.
     time_t now = time(NULL);
     for (NSString *bid in required) {
         NSString *dumpPath = dumpPathFor(bid);
         struct stat info;
         if (!dumpPath.length || stat(dumpPath.fileSystemRepresentation, &info) != 0) continue;
         double age = difftime(now, info.st_mtime);
-        if (age < 0 || age > 120) continue;
+        if (age < 0 || age > 900) continue;
         NSString *reason = nil; NSDictionary *meta = nil;
         if (ci_validateRRSKeychainFile(dumpPath, bid, &reason, &meta)) {
             [valid addObject:bid];
@@ -10370,7 +10370,7 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
                             msg:@"Snapshot RRS đã lưu. Dữ liệu và danh tính thiết bị hiện tại vẫn nguyên. Kiểm tra trong tab Backups trước khi Change Device."];
                 } else {
                     [self alert:@"Chưa Backup được"
-                            msg:[NSString stringWithFormat:@"%@\n\nZalo phải đang đăng nhập và còn khóa phiên. Nếu đã mất khóa phiên, cần đăng nhập lại trước khi tạo bản lưu có thể restore đăng nhập.", failure]];
+                            msg:[NSString stringWithFormat:@"%@\n\nDữ liệu Zalo chưa bị xóa.", failure]];
                 }
             }];
             if (bgTask != UIBackgroundTaskInvalid) {
@@ -11441,9 +11441,14 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
         ci_missingRequiredRRSKeychainDumps(b);
     if (missingRequiredDumps.count) {
         NSLog(@"[ChangeInfoIos] RRS ABORT: required login keychain missing for %@", missingRequiredDumps);
-        gLastRRSCreateFailure = [NSString stringWithFormat:
-            @"Keychain đăng nhập chưa đầy đủ hoặc không đọc được: %@",
-            [missingRequiredDumps componentsJoinedByString:@", "]];
+        NSString *detail = [missingRequiredDumps componentsJoinedByString:@", "];
+        if ([b containsObject:@"vn.com.vng.zingalo"] &&
+            [detail containsString:@"no_fresh_dump"]) {
+            gLastRRSCreateFailure = @"Chưa chụp được phiên Zalo. Mở Zalo, chờ 5 giây, rồi chuyển lại HIOS và bấm Backup Apps. Nếu Zalo vẫn đang đăng nhập thì không cần đăng nhập lại.";
+        } else {
+            gLastRRSCreateFailure = [NSString stringWithFormat:
+                @"Keychain đăng nhập chưa đủ hoặc không đọc được: %@. Mở app cần lưu rồi thử lại; chỉ đăng nhập lại nếu app đã thoát tài khoản.", detail];
+        }
         return NO;
     }
 

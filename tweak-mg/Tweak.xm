@@ -4634,7 +4634,7 @@ static void notify_cb(int t) {
                     // Capture after login when the user switches from the target
                     // app to HIOS. Run off the main thread with background time.
                     [[NSNotificationCenter defaultCenter]
-                        addObserverForName:UIApplicationDidEnterBackgroundNotification
+                        addObserverForName:UIApplicationWillResignActiveNotification
                                     object:nil queue:nil usingBlock:^(NSNotification *note) {
                         (void)note;
                         UIApplication *app = [UIApplication sharedApplication];
@@ -4660,15 +4660,17 @@ static void notify_cb(int t) {
                         });
                     }];
                 }
-                // ZJB-01/R3 FIX: the 4s auto-dump writes tmp/hios_keychain.plist on
-                // EVERY launch — a tool-identifying artifact inside the app sandbox.
-                // Keep launch-time Zalo auto-dump behind an explicit opt-in.
-                // The background transition above captures a logged-in session
-                // before HIOS opens; logged-out Zalo leaves no dump behind.
-                if (isViber || getConfigBool(@"zaloKeepLogin")) {
+                // Capture a logged-in session after launch as well. The dump
+                // writer validates Zalo's UID + matching crypt key and removes
+                // any stale file when the app is logged out, so a fresh device
+                // is left without a keychain-dump artifact.
+                if (isViber || isZalo) {
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
                                    ci_keychainDumpQueue(), ^{
-                        @autoreleasepool { ci_dumpKeychain(); ci_dumpViberIdentity(); }
+                        @autoreleasepool {
+                            ci_dumpKeychain();
+                            if (isViber) ci_dumpViberIdentity();
+                        }
                     });
                 }
             }
