@@ -1702,19 +1702,20 @@ static NSUInteger ci_randomizeIdentities(void) {
     [cm setObject:@(YES)           forKey:@"HasCellularConnectivity"]; // every iPhone has cellular
 
     // === Activation timestamp — stable per profile, random 6-18 months back ===
-    // Stored as Cocoa-style ISO8601 string so MGCopyAnswer hook can return it
-    // verbatim. Only generate once per Reset (don't overwrite if already set
-    // so a single account's claimed device keeps the same activation date).
-    if (![cm objectForKey:@"InitialActivationDate"]) {
-        NSInteger daysAgo = 180 + (NSInteger)arc4random_uniform(360);  // 6-18 months
-        NSDate *activated = [NSDate dateWithTimeIntervalSinceNow:-(double)daysAgo * 86400.0];
-        NSDateFormatter *df = [NSDateFormatter new];
-        df.dateFormat = @"yyyy-MM-dd'T'HH:mm:ssZZZZZ";
-        df.timeZone = [NSTimeZone timeZoneWithName:@"GMT"];
-        [cm setObject:[df stringFromDate:activated] forKey:@"InitialActivationDate"];
-        [cm setObject:@"Activated"                    forKey:@"ActivationState"];
-        [cm setObject:@(YES)                          forKey:@"ActivationStateAcknowledged"];
-    }
+    // One set of dates per Change Device. Keep each date stable for this profile
+    // and preserve it in an RRS restore; reusing the previous profile's dates
+    // makes otherwise rotated identifiers correlate across Changes.
+    NSInteger activationDaysAgo = 180 + (NSInteger)arc4random_uniform(360);
+    NSDate *activated = [NSDate dateWithTimeIntervalSinceNow:-(double)activationDaysAgo * 86400.0];
+    NSInteger installDaysAgo = 90 + (NSInteger)arc4random_uniform(90);
+    NSDate *installed = [NSDate dateWithTimeIntervalSinceNow:-(double)installDaysAgo * 86400.0];
+    NSDateFormatter *dateFmt = [NSDateFormatter new];
+    dateFmt.dateFormat = @"yyyy-MM-dd'T'HH:mm:ssZZZZZ";
+    dateFmt.timeZone = [NSTimeZone timeZoneWithName:@"GMT"];
+    [cm setObject:[dateFmt stringFromDate:activated] forKey:@"InitialActivationDate"];
+    [cm setObject:[dateFmt stringFromDate:installed] forKey:@"zaloFirstInstallDate"];
+    [cm setObject:@"Activated" forKey:@"ActivationState"];
+    [cm setObject:@(YES) forKey:@"ActivationStateAcknowledged"];
 
     // === kern.boottime — fresh boot looks suspicious. Pick last 1h-7d ago. ===
     // Tweak sysctlbyname hook returns this when apps query KERN_BOOTTIME.
@@ -1736,7 +1737,7 @@ static NSUInteger ci_randomizeIdentities(void) {
     //   SIMInsertedBefore    — flag chứng tỏ SIM không mới-cắm-hôm-nay. Zalo
     //                          check _SIMInsertionLogHistory indirect qua
     //                          CTCarrier metadata.
-    if (![cm objectForKey:@"LastRestoreDate"]) {
+    {
         // 0.5.8 fix (fork audit H6): clamp restore < activation - 30d so timeline
         // stays physically possible (restore AFTER first activation).
         NSString *actStr = [cm stringForKey:@"InitialActivationDate"];

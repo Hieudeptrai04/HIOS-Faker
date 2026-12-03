@@ -1638,16 +1638,11 @@ static BOOL isZaloFingerprintQuery(CFDictionaryRef query) {
 
 // Phase 2 trust signal — hook SecItemCopyMatching trả về fake date cho
 // kAppFirstInstallTime* queries (Zalo check "khi nào app cài lần đầu").
-// Return date 3-6 tháng trước (random per profile, stable qua config seed).
+// Return the date generated once for this profile by the host app.
 // Chỉ áp dụng khi process là Zalo + query match AppFirstInstall pattern.
 static NSData *ci_firstInstallFakeData(void) {
-    // Date 90-180 ngày trước — biểu diễn ISO8601 UTF-8 bytes (Zalo thường store string)
-    NSInteger daysBack = 90 + (NSInteger)arc4random_uniform(90);
-    NSDate *d = [NSDate dateWithTimeIntervalSinceNow:-(double)daysBack * 86400.0];
-    NSDateFormatter *df = [NSDateFormatter new];
-    df.dateFormat = @"yyyy-MM-dd'T'HH:mm:ssZZZZZ";
-    df.timeZone = [NSTimeZone timeZoneWithName:@"GMT"];
-    return [[df stringFromDate:d] dataUsingEncoding:NSUTF8StringEncoding];
+    NSString *date = getConfigStr(@"zaloFirstInstallDate");
+    return date.length ? [date dataUsingEncoding:NSUTF8StringEncoding] : nil;
 }
 static BOOL isAppFirstInstallQuery(CFDictionaryRef q) {
     if (!q) return NO;
@@ -1681,12 +1676,12 @@ static OSStatus hooked_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *res
     }
     // Phase 2 — intercept AppFirstInstallTime check, trả fake date 3-6 tháng trước
     if (isAppFirstInstallQuery(query)) {
-        if (result) {
-            NSData *fake = ci_firstInstallFakeData();
-            *result = (__bridge_retained CFTypeRef)fake;
+        NSData *fake = ci_firstInstallFakeData();
+        if (fake) {
+            if (result) *result = (__bridge_retained CFTypeRef)fake;
+            dbglog("Keychain.fakeFirstInstall %s\n", g_procname);
+            return errSecSuccess;
         }
-        dbglog("Keychain.fakeFirstInstall %s\n", g_procname);
-        return errSecSuccess;
     }
     return orig_SecItemCopyMatching(query, result);
 }
