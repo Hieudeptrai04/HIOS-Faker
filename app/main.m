@@ -71,7 +71,7 @@ static NSString *const kNotifyReload   = @"com.changeinfoios/ReloadPrefs";
 
 static int ci_run(const char *cmd); // defined below, forward decl for CIConfigManager.save shell-mirror
 
-static NSString *const kAppVersion = @"0.5.15-test";
+static NSString *const kAppVersion = @"0.5.16-test";
 static NSString *gLastRRSCreateFailure = nil;
 
 static NSString *CILocalConfigPath(void) {
@@ -159,11 +159,13 @@ static NSString *CIRRSDir(void) {
     // stop the tweak wiping Viber's keychain/app-group so an existing login persists.
     if (_cfg[@"viberKeepLogin"]  == nil) { _cfg[@"viberKeepLogin"]  = @(NO);  seeded = YES; }
     if (_cfg[@"locationEnabled"] == nil) { _cfg[@"locationEnabled"] = @(YES); seeded = YES; }
-    // Hardware lock default OFF: keep the FAKE model (the tweak now spoofs the
-    // SoC profile — cpufamily/cache — to match the faked model, so consistency
-    // no longer requires claiming the real model). Optional: turn it ON to claim
-    // the real device model for maximum consistency.
-    if (_cfg[@"_ci_hw_lock"]     == nil) { _cfg[@"_ci_hw_lock"]     = @(YES); seeded = YES; }
+    // Bản 0.5.15 đã ép model thật cho Zalo và lưu cờ YES vào cấu hình cũ.
+    // Chuyển một lần về OFF để khoảng model người dùng chọn có hiệu lực.
+    if (_cfg[@"_ci_hw_lock_v15_migrated"] == nil) {
+        _cfg[@"_ci_hw_lock"] = @(NO);
+        _cfg[@"_ci_hw_lock_v15_migrated"] = @(YES);
+        seeded = YES;
+    }
     // 4.3.40: `_ci_reset_location` no longer gates ci_resetAppLocation (hook
     // always runs now), so stop seeding it. If an old mirror still has a `NO`
     // value from 4.3.38, it's simply ignored.
@@ -1547,18 +1549,10 @@ static NSUInteger ci_randomizeIdentities(void) {
     }
     if (!preset) preset = presets[(NSUInteger)dLo + arc4random_uniform((uint32_t)(dHi - dLo + 1))];
 
-    // === HARDWARE LOCK (chống lệch phần cứng) ===
-    // On a physical device, claiming a model whose chip differs from the real one
-    // leaks an inconsistent hardware profile: cpufamily / cache sizes / GPU
-    // ("gpu,tXXXX", "AGXMetalAxx") / Metal device name all reveal the TRUE chip
-    // regardless of the spoofed model. That mismatch is a constant "tampered
-    // device" signal repeated on every account. When _ci_hw_lock is ON (default),
-    // force the spoofed model to the REAL device model so the hardware profile is
-    // genuinely consistent; only the unique IDs (serial/UDID/IMEI/MAC/IDFA) rotate.
+    // Chỉ khóa model thật khi người dùng bật tùy chọn này trong Fake Settings.
+    // Zalo không được tự ghi đè model đã chọn từ khoảng preset ở trên.
     id hwLockObj = [cm objectForKey:@"_ci_hw_lock"];
-    BOOL isZaloTarget = [[cm targetBundles] containsObject:@"vn.com.vng.zingalo"];
-    BOOL hwLock = isZaloTarget || (hwLockObj ? [hwLockObj boolValue] : YES);
-    if (isZaloTarget) [cm setObject:@(YES) forKey:@"_ci_hw_lock"];
+    BOOL hwLock = hwLockObj ? [hwLockObj boolValue] : NO;
     if (hwLock) {
         NSString *realPT = ci_realProductType();
         if (realPT.length) {
@@ -1567,6 +1561,8 @@ static NSUInteger ci_randomizeIdentities(void) {
             }
             [cm setObject:realPT forKey:@"_ci_hw_locked_to"];
         }
+    } else {
+        [cm setObject:nil forKey:@"_ci_hw_locked_to"];
     }
 
     // === REALISTIC iOS constraint per model ===
@@ -6442,6 +6438,8 @@ typedef NS_ENUM(NSInteger, CIRowKind) {
     [_rows addObject:[C range:@"" labels:iosLabels minKey:@"__iosMinIdx" maxKey:@"__iosMaxIdx"]];
 
     [_rows addObject:[C toggle:@"2. Fake Model" key:@"fake_uiddevice" indent:0]];
+    [_rows addObject:[C toggle:@"Khóa model theo máy thật" key:@"_ci_hw_lock" indent:24]];
+    [_rows addObject:[C note:@"Tắt: Change dùng khoảng model bên dưới. Bật: luôn dùng model thật của máy." indent:24]];
     [_rows addObject:[C toggle:@"📱 Zalo — giới hạn model ≤ iPhone 12 Pro Max" key:@"zalo_mode" indent:24]];
     [_rows addObject:[C note:@"BẬT (mặc định): cap model giả ≤ iPhone 12 Pro Max. TẮT: cho tới iPhone 17 (không khuyên khi reg Zalo)." indent:24]];
     // 4.3.39: three "safety net" toggles merged into always-safe defaults:
