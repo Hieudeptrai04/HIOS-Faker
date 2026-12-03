@@ -176,23 +176,23 @@ function criticalConfigReadback(disk, live, identityKeys, allBids, wipeGen, coun
 
 // CODEX P0-3 — MODEL of the per-app wipe verification gate. A sub is clean only if
 // rm ok AND mkdir ok AND dir exists+enumerated+empty. An app counts as wiped only if
-// ALL subs clean AND .ci_last_wipe reads back the EXACT counter AND .ci_gen reads back
-// the EXACT wipeGen. Otherwise it lands in failed with the specific reason(s).
-function wipeVerify(app){   // app: {name, subs:[{rmRc,mkdirRc,emptyRc}], lastRc, genRc, genChk}
+// ALL subs clean, both markers exact, and accessible keychain groups verified.
+function wipeVerify(app){   // app: {name, subs:[{rmRc,mkdirRc,emptyRc}], lastRc, genRc, genChk, keychainRc}
   const subsOK = app.subs.every(s => s.rmRc===0 && s.mkdirRc===0 && s.emptyRc===0);
   const lastWipeMarkerExact = app.lastRc===0;
   const genMarkerExact = app.genRc===0 && app.genChk===0;
+  const keychainOK = app.keychainRc>=0;
   const reasons = [];
   if(!subsOK) reasons.push('subs');
   if(!lastWipeMarkerExact) reasons.push('last_wipe');
   if(!genMarkerExact) reasons.push('gen');
-  return { ok: subsOK && lastWipeMarkerExact && genMarkerExact, reasons };
+  if(!keychainOK) reasons.push('keychain');
+  return { ok: subsOK && lastWipeMarkerExact && genMarkerExact && keychainOK, reasons };
 }
 
-// CODEX/self-review — MODEL of the preflight filter gate: require ONLY the injectable
-// target (Zalo) to be covered, NOT every user-selected/persisted bundle.
+// Every selected non-system target needs both filters for a clean Change Device.
 function filterGate(mgBundles, ctBundles, resetBids){
-  const gateBids = resetBids.includes(kZaloBIDModel) ? [kZaloBIDModel] : [];
+  const gateBids = resetBids.filter(bid => !bid.startsWith('com.apple.'));
   const mg = {Filter:{Bundles:mgBundles, Mode:'Any'}};
   const ct = {Filter:{Bundles:ctBundles, Executables:['CommCenter'], Mode:'Any'}};
   return staticFilterVerify(true, mg, gateBids) && staticFilterVerify(true, ct, gateBids);
@@ -250,9 +250,11 @@ const srcIdKeys = [...idBlock.slice(0, idBlock.indexOf('];')).matchAll(/@"([^"]+
 eq('identity keys match model', setEq(srcIdKeys, IDENTITY_KEYS) && srcIdKeys.length===IDENTITY_KEYS.length, true);
 // config save returns BOOL (item 4)
 eq('CIConfigManager save returns BOOL (item 4)', /-\s*\(BOOL\)save\b/.test(asrc), true);
+eq('save requires exact host and tweak copies',
+   /return\s+mirrorOK\s*&&\s*localExact;/.test(asrc), true);
 // wipe count gated by subsOK && BOTH markers exact (P0-3)
-eq('wiped++ gated by subs + both markers exact (P0-3)',
-   /if\s*\(subsOK\s*&&\s*lastWipeMarkerExact\s*&&\s*genMarkerExact\)\s*\{\s*wiped\+\+;/.test(asrc), true);
+eq('wiped++ gated by subs + both markers + keychain (P0-3)',
+   /if\s*\(subsOK\s*&&\s*lastWipeMarkerExact\s*&&\s*genMarkerExact\s*&&\s*keychainRc\s*>=\s*0\)\s*\{\s*wiped\+\+;/.test(asrc), true);
 // REAL shipped filters must satisfy the item-3 static verify for Zalo (Bundles+Mode).
 // This is a FILE check (not just a model): the package these tweaks ship in bakes Zalo
 // with Mode=Any, so the read-only preflight will PROCEED for a Zalo change (not abort).
@@ -296,14 +298,24 @@ eq('critical readback checks wipe_counter_', /ci_criticalConfigReadback[\s\S]*?w
 eq('critical readback checks wipe_deadline future', /ci_criticalConfigReadback[\s\S]*?wipe_deadline[\s\S]*?timeIntervalSince1970/.test(asrc), true);
 // P0-1: the pre-wipe abort GATES on filterOK too (filter recheck now blocks the wipe).
 eq('pre-wipe abort gates on filterOK (P0-1)',
-   /if\s*\(!mirrorSaved\s*\|\|\s*!cfgReadback\s*\|\|\s*!filterOK\)/.test(asrc), true);
+   /if\s*\(!configSaved\s*\|\|\s*!cfgReadback\s*\|\|\s*!filterOK\s*\|\|\s*!restoreFlagsOK\)/.test(asrc), true);
 // ORDERING: the pre-wipe gate log must appear BEFORE the "Step 2 done" wipe log.
 const idxStage = asrc.indexOf('pre-wipe gate OK');
 const idxWiped = asrc.indexOf('Step 2 done: VERIFIED-wiped');
 eq('config+filter gate BEFORE wipe', idxStage > 0 && idxWiped > 0 && idxStage < idxWiped, true);
-// Filter gate requires ONLY the injectable target (Zalo), not every resetBid.
-eq('filter gate uses injectable-only gateBids',
-   /gateBids\s*=\s*\[resetBids containsObject:kZaloBID\]\s*\?\s*@\[kZaloBID\]\s*:\s*@\[\]/.test(asrc), true);
+// Final gate includes every selected non-system target after preflight.
+eq('filter gate uses all selected supported targets',
+   /\[allGateBids addObject:bid\]/.test(asrc) &&
+   /gateBids\s*=\s*\[allGateBids copy\]/.test(asrc), true);
+eq('preflight requires configured keychain groups',
+   /ci_keychainWipeGroupsForBundle\(bid\)\.count\s*==\s*0/.test(asrc), true);
+eq('pre-wipe gate verifies old restore flags were cleared',
+   /!configSaved\s*\|\|\s*!cfgReadback\s*\|\|\s*!filterOK\s*\|\|\s*!restoreFlagsOK/.test(asrc), true);
+eq('new Firebase ID is seeded after cross-app cleanup',
+   asrc.indexOf('ci_wipeCrossAppResidue(verifiedTargets)') > 0 &&
+   asrc.indexOf('ci_resetAppFingerprint(a.bundleID, a.containerPath)',
+                asrc.indexOf('ci_wipeCrossAppResidue(verifiedTargets)')) >
+   asrc.indexOf('ci_wipeCrossAppResidue(verifiedTargets)'), true);
 // Blocker 5: every persisted targetBundles entry validated as a non-empty NSString.
 eq('resetBids entries validated as non-empty NSString',
    /isKindOfClass:\[NSString class\]\]\s*&&\s*\[\(NSString \*\)b length\]/.test(asrc), true);
@@ -443,19 +455,16 @@ eq('COUNTEREXAMPLE all fail → wiped=0, all PARTIAL', wipeGate([
 console.log('NOTE: ITEM 2 (LSApplicationProxy fresh-resolve) + ITEM 3 lstat + real disk I/O / shell rc are');
 console.log('      NOT exercised here (need a device/runtime) — see DEVICE RUNTIME VERIFICATION = BLOCKED_RUNTIME.');
 
-// ---------------- CODEX/self-review: filter gate = injectable-only ----------------
-// The regression: passing the FULL selection to the filter verify aborted the whole
-// Zalo change when a non-baked app (WhatsApp) or a persisted always-include (Safari/
-// Maps, absent from the CT filter) was also selected. The gate must require ONLY Zalo.
-console.log('\n== CODEX: preflight filter gate requires ONLY the injectable target ==');
+// ---------------- Clean Change: every chosen app must be injectable ----------------
+console.log('\n== Clean Change: filter gate requires every selected user app ==');
 const MG_BAKED = ['vn.com.vng.zingalo','com.apple.mobilesafari','com.apple.Maps','com.apple.weather'];
 const CT_BAKED = ['vn.com.vng.zingalo','com.facebook.Facebook'];   // CT omits com.apple.* by design
 eq('Zalo alone → gate passes', filterGate(MG_BAKED, CT_BAKED, ['vn.com.vng.zingalo']), true);
-eq('REGRESSION FIX: Zalo + non-baked WhatsApp → still passes (WhatsApp is wipe-only)',
-   filterGate(MG_BAKED, CT_BAKED, ['vn.com.vng.zingalo','com.whatsapp.WhatsApp']), true);
-eq('REGRESSION FIX: Zalo + persisted Safari/Maps (absent from CT) → still passes',
+eq('Zalo + unsupported WhatsApp → abort before wipe',
+   filterGate(MG_BAKED, CT_BAKED, ['vn.com.vng.zingalo','com.whatsapp.WhatsApp']), false);
+eq('Zalo + system Safari/Maps → gate passes',
    filterGate(MG_BAKED, CT_BAKED, ['vn.com.vng.zingalo','com.apple.mobilesafari','com.apple.Maps']), true);
-eq('no Zalo selected → structural-only gate passes', filterGate(MG_BAKED, CT_BAKED, ['com.whatsapp.WhatsApp']), true);
+eq('unsupported app alone → abort', filterGate(MG_BAKED, CT_BAKED, ['com.whatsapp.WhatsApp']), false);
 eq('COUNTEREXAMPLE Zalo requested but MG filter lacks Zalo → gate fails',
    filterGate(['com.apple.mobilesafari'], CT_BAKED, ['vn.com.vng.zingalo']), false);
 eq('COUNTEREXAMPLE Zalo requested but CT filter lacks Zalo → gate fails',
@@ -502,7 +511,7 @@ eq('P0-2 COUNTEREXAMPLE identity stale → FAIL (delegates to configMirrorMatche
 // ---------------- CODEX P0-3: per-app wipe verification (no false greens) ----------------
 console.log('\n== CODEX P0-3: wipe verify — subs clean + BOTH markers exact ==');
 const cleanSub = {rmRc:0, mkdirRc:0, emptyRc:0};
-const okApp = {name:'Zalo', subs:[cleanSub,cleanSub,cleanSub,cleanSub,cleanSub], lastRc:0, genRc:0, genChk:0};
+const okApp = {name:'Zalo', subs:[cleanSub,cleanSub,cleanSub,cleanSub,cleanSub], lastRc:0, genRc:0, genChk:0, keychainRc:0};
 eq('P0-3 all clean + both markers exact → wiped', wipeVerify(okApp).ok, true);
 eq('P0-3 COUNTEREXAMPLE a sub emptyRc!=0 (dir missing/ls err/non-empty) → NOT wiped',
    wipeVerify({...okApp, subs:[cleanSub,{rmRc:0,mkdirRc:0,emptyRc:3},cleanSub,cleanSub,cleanSub]}).ok, false);
@@ -516,6 +525,16 @@ eq('P0-3 COUNTEREXAMPLE .ci_gen mismatch (genChk!=0) → NOT wiped, reason gen',
    wipeVerify({...okApp, genChk:1}).reasons.includes('gen'), true);
 eq('P0-3 gen write fail (genRc!=0) → NOT wiped (one-shot keychain would not run)',
    wipeVerify({...okApp, genRc:1}).ok, false);
+eq('keychain delete/verify fail → NOT counted', wipeVerify({...okApp, keychainRc:-1}).ok, false);
+
+// Missing .ci_last_udid is normal on upgrades and on the first stamped Change.
+// It cannot authorize a fallback wipe. A proven transition can.
+console.log('\n== One-shot UDID fallback ==');
+const fallbackDue = (last, current) => Boolean(last && current && last!==current);
+eq('missing baseline → keep existing login', fallbackDue(null,'new-udid'), false);
+eq('same UDID on second launch → no second wipe', fallbackDue('new-udid','new-udid'), false);
+eq('known UDID transition → fallback wipe', fallbackDue('old-udid','new-udid'), true);
+eq('source requires a nonempty old UDID', /curUDID\.length\s*&&\s*lastUDID\.length\s*&&/.test(src), true);
 
 // ---------------- NON-GATING benchmark ----------------
 const N=200000, p='/System/Library/PrivateFrameworks/Foo.framework/Bar/qux.dylib';

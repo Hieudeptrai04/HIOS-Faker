@@ -70,7 +70,7 @@ static NSString *const kNotifyReload   = @"com.changeinfoios/ReloadPrefs";
 
 static int ci_run(const char *cmd); // defined below, forward decl for CIConfigManager.save shell-mirror
 
-static NSString *const kAppVersion = @"0.5.9-beta";
+static NSString *const kAppVersion = @"0.5.10-beta";
 static NSString *gLastRRSCreateFailure = nil;
 
 static NSString *CILocalConfigPath(void) {
@@ -103,7 +103,7 @@ static NSString *CIRRSDir(void) {
 - (BOOL)boolForKey:(NSString *)key;
 - (NSInteger)integerForKey:(NSString *)key;
 - (void)setObject:(id)value forKey:(NSString *)key;
-- (BOOL)save;   // ITEM 4: returns whether the tweak-readable /var/jb mirror was written
+- (BOOL)save;   // cả bản local và mirror tweak phải ghi/đọc lại khớp
 - (void)notifyReload;
 - (void)syncProfileWithPublicIPCompletion:(void(^)(BOOL success, NSString *city,
                                                      NSString *country, NSString *err))completion;
@@ -238,10 +238,13 @@ static NSString *CIRRSDir(void) {
                                                              options:0 error:nil];
     if (!data) { NSLog(@"[ChangeInfoIos] save: plist serialization failed!"); return NO; }
 
-    // Always write to app sandbox first (never fails)
+    // Persist the host copy as well as the tweak mirror. A successful mirror
+    // with a stale host copy would be overwritten on the next app launch.
     BOOL localOK = [data writeToFile:CILocalConfigPath() atomically:YES];
+    NSData *localVerify = [NSData dataWithContentsOfFile:CILocalConfigPath()];
+    BOOL localExact = localOK && [localVerify isEqualToData:data];
     NSLog(@"[ChangeInfoIos] save: local=%@ (%lu bytes, %lu keys)",
-          localOK ? @"OK" : @"FAIL", (unsigned long)data.length, (unsigned long)_cfg.count);
+          localExact ? @"OK" : @"FAIL", (unsigned long)data.length, (unsigned long)_cfg.count);
 
     // Now try multiple strategies to write to shared prefs path
     NSString *dir = [kSharedPrefPath stringByDeletingLastPathComponent];
@@ -401,7 +404,7 @@ static NSString *CIRRSDir(void) {
     }
 
     [self notifyReload];
-    return mirrorOK;   // ITEM 4: caller can verify the tweak-readable mirror was written
+    return mirrorOK && localExact;
 }
 
 - (void)notifyReload {
@@ -2302,7 +2305,8 @@ static NSUInteger ci_randomizeIdentities(void) {
     NSString *finalRegion = [cm stringForKey:@"RegionCode"] ?: @"VN";
     [cm setObject:ci_randPartNumberForRegion(finalRegion) forKey:@"ModelNumber"];
 
-    [cm save];
+    // Chỉ chuẩn bị hồ sơ trong bộ nhớ. Change Device sẽ ghi và kiểm tra bản
+    // mirror sau khi mọi target đã qua preflight, trước khi xóa dữ liệu.
     return ids.count + 12;
 }
 
@@ -3560,47 +3564,7 @@ static NSDictionary *ci_hostDumpKeychainForBundle(NSString *bundleID, NSString *
               @"reason":    published ? @"ok" : pubReason };
 }
 
-// Age of a foreign dump in seconds via the shell child (NSFileManager stat is
-// MAC-blocked on the same devices where direct NSData reads fail). Return codes:
-//   >= 0  age in seconds
-//   -1    file missing or smaller than 200 bytes (reject)
-//   -2    file exists but mtime could not be read (do NOT reject on age — the
-//         freshness ceiling is a best-effort guard, never the truth condition).
-//
-// (Item 4) There is deliberately NO comparison against a Backup-press marker:
-// Viber auto-dumps a few seconds after it opens, so a valid dump routinely
-// predates the Backup press and must still be accepted.
-static long ci_foreignDumpAgeSeconds(NSString *path) {
-    if (path.length == 0) return -1;
-    NSString *safe = [path stringByReplacingOccurrencesOfString:@"'" withString:@""];
-    NSString *out = [NSTemporaryDirectory() stringByAppendingPathComponent:
-        [NSString stringWithFormat:@"ci_kcage_%@.txt", [[NSUUID UUID] UUIDString]]];
-    NSString *safeOut = [out stringByReplacingOccurrencesOfString:@"'" withString:@""];
-    // stat differs across BSD/BusyBox/coreutils; try -f %m then -c %Y.
-    NSString *cmd = [NSString stringWithFormat:
-        @"if [ -f '%@' ] && [ \"$(wc -c < '%@' 2>/dev/null)\" -gt 200 ]; then "
-        @"m=$(stat -f %%m '%@' 2>/dev/null || stat -c %%Y '%@' 2>/dev/null); "
-        @"if [ -n \"$m\" ]; then echo $(( $(date +%%s) - m )) > '%@'; else echo -2 > '%@'; fi; "
-        @"else echo -1 > '%@'; fi",
-        safe, safe, safe, safe, safeOut, safeOut, safeOut];
-    ci_run([cmd UTF8String]);
-    NSString *txt = [NSString stringWithContentsOfFile:out encoding:NSUTF8StringEncoding error:nil];
-    [[NSFileManager defaultManager] removeItemAtPath:out error:nil];
-    if (!txt.length) return -2;   // couldn't read our own scratch → don't reject on age
-    return (long)[[txt stringByTrimmingCharactersInSet:
-        [NSCharacterSet whitespaceAndNewlineCharacterSet]] integerValue];
-}
-
-// A dump is fresh enough when its age is within the ceiling, or when the age is
-// simply unknown (age == -2). A missing/too-small file (age == -1) is not fresh.
-static BOOL ci_dumpAgeWithinCeiling(long age, long ceilingSeconds) {
-    return age == -2 || (age >= 0 && age <= ceilingSeconds);
-}
-
-// Capture and validate only bundles whose login actually depends on keychain.
-// 4.3.31 polled Safari/Maps/Weather too, guaranteeing an unnecessary 8-second
-// wait, then parsed Viber's foreign-container plist directly and rejected a
-// valid dump when sandbox MAC denied open(2).
+// Lấy keychain mới cho từng app đăng nhập; dump cũ trong tmp có thể thuộc acc khác.
 static NSArray<NSString *> *ci_missingRequiredRRSKeychainDumps(
     NSArray<NSString *> *bundleIDs) {
     NSMutableArray<NSString *> *required = [NSMutableArray array];
@@ -3611,8 +3575,6 @@ static NSArray<NSString *> *ci_missingRequiredRRSKeychainDumps(
             [required addObject:bid];
     }
     if (required.count == 0) return @[];
-
-    const long kFreshnessCeiling = 15 * 60;   // seconds — upper bound only (item 4)
 
     // (Item 2) Resolve the live Data container EXACTLY ONCE per bundle and freeze
     // the map. Every later step — existing check, host capture, notify/poll,
@@ -3633,27 +3595,7 @@ static NSArray<NSString *> *ci_missingRequiredRRSKeychainDumps(
 
     NSMutableSet<NSString *> *valid = [NSMutableSet set];
 
-    // (Item 4) Accept an EXISTING valid dump created during a recent Viber open,
-    // even if it predates the Backup press. Only a truly stale (>15 min) file is
-    // rejected here. Semantic validity (viberUID + viberDeviceKey) is the gate.
-    for (NSString *bid in required) {
-        NSString *dumpPath = dumpPathFor(bid);
-        if (!dumpPath.length) continue;
-        long age = ci_foreignDumpAgeSeconds(dumpPath);
-        NSString *reason = nil; NSDictionary *meta = nil;
-        BOOL semanticOK = ci_validateRRSKeychainFile(dumpPath, bid, &reason, &meta);
-        BOOL fresh = ci_dumpAgeWithinCeiling(age, kFreshnessCeiling);
-        ci_rrsKcDiag([NSString stringWithFormat:
-            @"existing bid=%@ age=%lds items=%@ accounts=%@ semantic=%d reason=%@ fresh=%d",
-            bid, age, meta[@"itemCount"] ?: @"-", meta[@"accounts"] ?: @"-",
-            (int)semanticOK, reason ?: @"-", (int)fresh]);
-        if (semanticOK && fresh) [valid addObject:bid];
-    }
-
-    // (Item 5/6) Host capture for bundles that still lack a candidate. The bytes
-    // are validated IN RAM inside ci_hostDumpKeychainForBundle before publish; a
-    // successful publish is authoritative — we do NOT read the foreign container
-    // back to decide success.
+    // Host lấy và kiểm tra byte trong RAM trước khi ghi vào container app.
     for (NSString *bid in required) {
         if ([valid containsObject:bid]) continue;
         NSString *container = containers[bid];
@@ -3669,13 +3611,18 @@ static NSArray<NSString *> *ci_missingRequiredRRSKeychainDumps(
         if (published) [valid addObject:bid];   // bytes already semantic-validated in RAM
     }
 
-    // (Item 7) Only notify + poll bundles that STILL have no valid candidate.
-    // notify_post is best-effort (Viber may be suspended); we simply wait for a
-    // valid dump to appear on disk. A partial/malformed file keeps us waiting —
-    // it never crashes and never counts as valid.
+    // Nếu host không đọc được, nhờ tweak ghi dump mới. Marker loại dump cũ.
     NSMutableArray<NSString *> *pending = [NSMutableArray array];
-    for (NSString *bid in required)
-        if (![valid containsObject:bid] && containers[bid].length) [pending addObject:bid];
+    NSMutableDictionary<NSString *, NSString *> *markers = [NSMutableDictionary dictionary];
+    for (NSString *bid in required) {
+        if ([valid containsObject:bid] || !containers[bid].length) continue;
+        NSString *marker = [NSTemporaryDirectory() stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"ci_kc_fresh_%@", [[NSUUID UUID] UUIDString]]];
+        if ([[@"" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:marker atomically:YES]) {
+            markers[bid] = marker;
+            [pending addObject:bid];
+        }
+    }
 
     if (pending.count) {
         notify_post("com.changeinfoios/dump_keychain");
@@ -3684,16 +3631,18 @@ static NSArray<NSString *> *ci_missingRequiredRRSKeychainDumps(
             NSMutableArray<NSString *> *stillPending = [NSMutableArray array];
             for (NSString *bid in pending) {
                 NSString *dumpPath = dumpPathFor(bid);
-                long age = ci_foreignDumpAgeSeconds(dumpPath);
+                NSString *safeDump = [dumpPath stringByReplacingOccurrencesOfString:@"'" withString:@""];
+                NSString *safeMarker = [markers[bid] stringByReplacingOccurrencesOfString:@"'" withString:@""];
+                BOOL fresh = ci_run([[NSString stringWithFormat:
+                    @"test '%@' -nt '%@'", safeDump, safeMarker] UTF8String]) == 0;
                 NSString *reason = nil; NSDictionary *meta = nil;
-                BOOL semanticOK = dumpPath.length &&
+                BOOL semanticOK = fresh && dumpPath.length &&
                     ci_validateRRSKeychainFile(dumpPath, bid, &reason, &meta);
-                BOOL fresh = ci_dumpAgeWithinCeiling(age, kFreshnessCeiling);
                 if (semanticOK && fresh) {
                     [valid addObject:bid];
                     ci_rrsKcDiag([NSString stringWithFormat:
-                        @"poll bid=%@ retry=%d OK age=%lds items=%@",
-                        bid, retry, age, meta[@"itemCount"] ?: @"-"]);
+                        @"poll bid=%@ retry=%d OK fresh=1 items=%@",
+                        bid, retry, meta[@"itemCount"] ?: @"-"]);
                 } else {
                     [stillPending addObject:bid];
                 }
@@ -3702,10 +3651,10 @@ static NSArray<NSString *> *ci_missingRequiredRRSKeychainDumps(
             if (pending.count && retry < 15) [NSThread sleepForTimeInterval:0.5];
         }
     }
+    for (NSString *marker in markers.allValues)
+        [[NSFileManager defaultManager] removeItemAtPath:marker error:nil];
 
-    // (Item 8) The `valid` set is authoritative. Do NOT re-resolve the container
-    // or re-parse the dump here: the existing/published file already sitting at
-    // <container>/tmp/hios_keychain.plist is exactly what the tar captures.
+    // Chỉ nhận dump mới của host hoặc dump tweak ghi sau marker.
     NSMutableArray<NSString *> *missing = [NSMutableArray array];
     for (NSString *bid in required)
         if (![valid containsObject:bid]) [missing addObject:bid];
@@ -3778,19 +3727,25 @@ static int ci_hostWipeKeychainForBundle(NSString *bundleID) {
     //    agrp contains the bundleID (default + extensions), found via a wildcard
     //    enumeration across all classes (attributes returned use the short names).
     NSMutableSet<NSString *> *groups = [NSMutableSet setWithArray:ci_keychainWipeGroupsForBundle(bundleID)];
+    int failures = 0;
     for (id cls in classes) {
         NSDictionary *q = @{ (__bridge id)kSecClass:              cls,
                              (__bridge id)kSecMatchLimit:         (__bridge id)kSecMatchLimitAll,
                              (__bridge id)kSecReturnAttributes:   (__bridge id)kCFBooleanTrue,
                              (__bridge id)kSecAttrSynchronizable: (__bridge id)kSecAttrSynchronizableAny };
         CFTypeRef res = NULL;
-        if (SecItemCopyMatching((__bridge CFDictionaryRef)q, &res) == errSecSuccess && res) {
+        OSStatus scanStatus = SecItemCopyMatching((__bridge CFDictionaryRef)q, &res);
+        if (scanStatus == errSecSuccess && res) {
             NSArray *arr = (CFGetTypeID(res) == CFArrayGetTypeID()) ? (__bridge NSArray *)res : @[ (__bridge id)res ];
             for (id itd in arr) {
                 if (![itd isKindOfClass:[NSDictionary class]]) continue;
                 NSString *ag = ((NSDictionary *)itd)[@"agrp"];
                 if ([ag isKindOfClass:[NSString class]] && [ag containsString:bundleID]) [groups addObject:ag];
             }
+        }
+        if (scanStatus != errSecSuccess && scanStatus != errSecItemNotFound) {
+            failures++;
+            NSLog(@"[ChangeInfoIos] keychain group scan failed: %@ status=%d", bundleID, (int)scanStatus);
         }
         if (res) CFRelease(res);
     }
@@ -3805,19 +3760,39 @@ static int ci_hostWipeKeychainForBundle(NSString *bundleID) {
                 (__bridge id)kSecAttrAccessGroup:    g,
                 (__bridge id)kSecAttrSynchronizable: (__bridge id)kSecAttrSynchronizableAny });
             if (st == errSecSuccess) classDeletes++;
+            if (st != errSecSuccess && st != errSecItemNotFound) {
+                failures++;
+                NSLog(@"[ChangeInfoIos] keychain delete failed: %@ group=%@ status=%d",
+                      bundleID, g, (int)st);
+            }
+            NSDictionary *verifyQuery = @{
+                (__bridge id)kSecClass: cls,
+                (__bridge id)kSecAttrAccessGroup: g,
+                (__bridge id)kSecAttrSynchronizable: (__bridge id)kSecAttrSynchronizableAny,
+                (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne,
+                (__bridge id)kSecReturnAttributes: (__bridge id)kCFBooleanTrue
+            };
+            CFTypeRef remaining = NULL;
+            OSStatus verifyStatus = SecItemCopyMatching((__bridge CFDictionaryRef)verifyQuery, &remaining);
+            if (remaining) CFRelease(remaining);
+            if (verifyStatus != errSecItemNotFound) {
+                failures++;
+                NSLog(@"[ChangeInfoIos] keychain not verified empty: %@ group=%@ status=%d",
+                      bundleID, g, (int)verifyStatus);
+            }
         }
     }
 
     // 3) Diagnostic log to a file (no syslog on device) — SSH-readable to verify.
-    NSString *line = [NSString stringWithFormat:@"[kcwipe] bid=%@ groups=%lu classDeletes=%d :: %@\n",
-                      bundleID, (unsigned long)groups.count, classDeletes,
+    NSString *line = [NSString stringWithFormat:@"[kcwipe] bid=%@ groups=%lu classDeletes=%d failures=%d :: %@\n",
+                       bundleID, (unsigned long)groups.count, classDeletes, failures,
                       [[groups allObjects] componentsJoinedByString:@" "]];
     NSString *p = @"/var/jb/etc/changeinfoios/kc_wipe.log";
     NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:p];
     if (!fh) { [[NSData data] writeToFile:p atomically:YES]; fh = [NSFileHandle fileHandleForWritingAtPath:p]; }
     if (fh) { @try { [fh seekToEndOfFile]; [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; } @finally { [fh closeFile]; } }
     NSLog(@"[ChangeInfoIos] %@", line);
-    return classDeletes;
+    return failures ? -1 : classDeletes;
 }
 
 // Reset a bundle's TCC permissions for REAL by talking to the running tccd over
@@ -4861,6 +4836,14 @@ static NSString *ci_exportRRSEntry(CIRRSEntry *e, NSString *destDir, NSString **
         return nil;
     }
     [w closeFile]; [r closeFile];
+    unsigned long long sourceBytes = [[fm attributesOfItemAtPath:tar error:nil][NSFileSize] unsignedLongLongValue];
+    unsigned long long outputBytes = [[fm attributesOfItemAtPath:out error:nil][NSFileSize] unsignedLongLongValue];
+    unsigned long long expectedBytes = 12ULL + (unsigned long long)meta.length + sourceBytes;
+    if (sourceBytes < 1024 || outputBytes != expectedBytes) {
+        [fm removeItemAtPath:out error:nil];
+        if (errOut) *errOut = @"Export .rrs chưa đủ byte; snapshot gốc vẫn được giữ.";
+        return nil;
+    }
     return out;
 }
 
@@ -4927,49 +4910,20 @@ static CIRRSEntry *ci_importRRSFile(NSString *path, NSString **errOut) {
         [fm removeItemAtPath:dst error:nil];
         if (errOut) *errOut = @"Payload rỗng — file .rrs hỏng."; return nil;
     }
+    if (ci_run([[NSString stringWithFormat:
+        @"tar -tf '%@' >/dev/null 2>&1", dst] UTF8String]) != 0) {
+        [fm removeItemAtPath:dst error:nil];
+        if (errOut) *errOut = @"Payload tar của .rrs không đọc được hoặc đã bị cắt.";
+        return nil;
+    }
     if (e.totalSize == 0) e.totalSize = tarSize;
 
     [[CIRRSStore shared] addEntry:e];
     return e;
 }
 
-// Build the `tar -cf …` command shared by createRRSForBundles and
-// rebackupEntry, with --exclude rules that strip cache/log paths.
-// Empirical: an unfiltered Zalo backup ran 77 MB; the same content
-// with these exclusions drops to ~25-35 MB without losing anything
-// the restore path needs (chat sqlite, profile sqlite, KVCore,
-// Preferences, Cookies, tmp/hios_keychain.plist all preserved).
-//
-// What we SKIP (regenerable on next launch):
-//   Library/Caches/*               iOS URLCache + app caches
-//   Library/WebKit/*               WKWebView blob storage
-//   Library/HTTPStorages/*         NSURLSession httpcookies cache
-//   Library/Saved Application State  iOS scene snapshot
-//   Documents/InstantCacheData/*   Zalo instant cache
-//   Documents/Logs/*               per-level log txt files
-//   Documents/LogSocket/*          socket-level traces
-//   Documents/QoS/*                quality-of-service metrics
-//   Documents/UpResult/*           upload result staging
-//   Documents/UpTemp/*             upload temp staging
-//   Documents/DownTemp/*           download temp staging
-//   Documents/VoipLogStats/*       VoIP telemetry
-//   Documents/zinstant_apps/*      mini-app cache
-//   Documents/cloud_audit/*        cloud-side audit logs
-//   Documents/services/*           runtime service queue
-//   Documents/FTS*/*               full-text search index (rebuilds)
-//
-// What we KEEP (load-bearing for restore):
-//   Documents/*.sqlite             chat, profile, contacts, settings
-//   Documents/KVCore/*             account session metadata
-//   Documents/Data/*               user content
-//   Documents/kvs, mmkv            key-value persistence
-//   Documents/ZaloAnalytics/*      analytics state (small)
-//   Library/Preferences/*          NSUserDefaults
-//   Library/Cookies/*              auth cookies
-//   Library/Application Support/*  app-managed persistence
-//   tmp/hios_keychain.plist        the dump our tweak writes
-//   tmp/* (all other)              transient state, small
-//   /var/jb/etc/changeinfoios/*    spoof config + DC state
+// Dùng chung lệnh tar cho backup và lưu lại. Giữ Documents, Preferences,
+// WebKit, HTTPStorages, Firebase, keychain và config của môi trường cũ.
 static NSString *ci_buildTarCommand(NSString *tarPath,
                                      NSArray<NSString *> *containerPaths,
                                      NSString *errLog) {
@@ -5025,8 +4979,6 @@ static NSString *ci_buildTarCommand(NSString *tarPath,
             @"Library/Caches/com.apple.nsurlsessiond",
             @"Library/Caches/ZALO_RAM_FILE_CACHE",
             @"Library/Caches/zinstant",
-            @"Library/Caches/com.firebase.installations",
-            @"Library/Caches/google_firebase_messaging",
             @"Library/Caches/Mapbox",
             @"Library/Saved Application State",
             @"Documents/Logs",
@@ -5035,25 +4987,8 @@ static NSString *ci_buildTarCommand(NSString *tarPath,
             @"Documents/VoipLogStats",
             @"Documents/cloud_audit/download_cache",
             @"Documents/GlobalSearch",
-            // ---- Zalo LOGIN-ONLY slimming (measured live 2026-08-13: 72M container) ----
-            // The weight is media / download-temp / sticker cache — NONE of it is the
-            // login layer. Login-critical data is small and ALL KEPT: profile.sqlite,
-            // social.sqlite, KVChat, kvs, KVCore, Library/{Preferences,Cookies,
-            // HTTPStorages,WebKit,Application Support} + the keychain dump + config.
-            // Cutting these regenerable big dirs drops a Zalo .rrs from ~72M to ~7M;
-            // Zalo re-downloads media/stickers from the server after restore.
-            // NOTE: the old "keep DownTemp/UpTemp (may hold tokens)" caution is
-            // superseded — these are file-transfer STAGING buffers, not token stores
-            // (tokens live in keychain / Cookies / HTTPStorages, all kept). MUST be
-            // restore-verified once on-device before relying on it.
-            @"Documents/Data",              // 24M  downloaded/sent media
-            @"Documents/DownTemp",          // 23M  download temp staging
-            @"Documents/UpTemp",            //      upload temp staging
-            @"Documents/UpResult",          //      upload result staging
-            @"Documents/StickerSuggestion", // 8.3M sticker suggestion cache
-            @"Documents/Sticker",           // 1.9M sticker cache
-            @"Documents/ZaloAnalytics",     // 2.1M analytics blobs
-            @"Documents/RemoteConfig",      // 960K server config, re-fetched
+            // Giữ toàn bộ Documents và Firebase của Zalo vì chưa chứng minh
+            // các thư mục này không mang trạng thái phiên đăng nhập.
             // ---- Viber slimming (re-measured on a REAL account 2026-07-24) ----
             // The first pass was sized against a freshly-registered account and
             // missed almost everything: once Viber has been used it downloads
@@ -5114,6 +5049,58 @@ static NSString *ci_buildTarCommand(NSString *tarPath,
     for (NSString *p in containerPaths) [cmd appendFormat:@" '%@'", p];
     if (errLog.length) [cmd appendFormat:@" 2>%@", errLog];
     return cmd;
+}
+
+// Kiểm tra chính file tar: nguồn đủ không có nghĩa tar đã chứa đủ.
+static NSArray<NSString *> *ci_missingRRSArchiveMembers(NSString *tarPath,
+                                                         NSArray<NSString *> *bids) {
+    NSString *manifestPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"ci_rrs_manifest_%@.txt", [[NSUUID UUID] UUIDString]]];
+    int manifestRC = ci_run([[NSString stringWithFormat:
+        @"tar -tf '%@' > '%@' 2>/dev/null", tarPath, manifestPath] UTF8String]);
+    NSString *manifestText = [NSString stringWithContentsOfFile:manifestPath
+        encoding:NSUTF8StringEncoding error:nil];
+    [[NSFileManager defaultManager] removeItemAtPath:manifestPath error:nil];
+    NSArray<NSString *> *members = [manifestText componentsSeparatedByCharactersInSet:
+        [NSCharacterSet newlineCharacterSet]];
+    BOOL (^hasSuffix)(NSString *) = ^BOOL(NSString *suffix) {
+        for (NSString *member in members)
+            if ([member hasSuffix:suffix]) return YES;
+        return NO;
+    };
+    NSMutableArray<NSString *> *missingMembers = [NSMutableArray array];
+    if (manifestRC != 0 || !hasSuffix(@"/changeinfoios/config.plist"))
+        [missingMembers addObject:@"config.plist"];
+    for (NSString *bid in bids) {
+        NSString *container = ci_findDataContainerForBundle(bid);
+        NSString *uuid = container.lastPathComponent;
+        if (!uuid.length || !hasSuffix([NSString stringWithFormat:
+            @"/%@/.com.apple.mobile_container_manager.metadata.plist", uuid]))
+            [missingMembers addObject:[bid stringByAppendingString:@" Data metadata"]];
+        if (ci_bundleRequiresRRSKeychain(bid) &&
+            (!uuid.length || !hasSuffix([NSString stringWithFormat:
+                @"/%@/tmp/hios_keychain.plist", uuid])))
+            [missingMembers addObject:[bid stringByAppendingString:@" keychain dump"]];
+        for (NSString *gid in ci_appGroupIDsForBundle(bid)) {
+            NSString *groupPath = ci_findAppGroupContainer(gid);
+            NSString *groupUUID = groupPath.lastPathComponent;
+            if (!groupUUID.length || !hasSuffix([NSString stringWithFormat:
+                @"/%@/.com.apple.mobile_container_manager.metadata.plist", groupUUID]))
+                [missingMembers addObject:[gid stringByAppendingString:@" metadata"]];
+            if ([gid isEqualToString:@"group.viber.share.container"]) {
+                BOOL hasSession = NO;
+                NSString *groupSegment = [NSString stringWithFormat:@"/%@/", groupUUID ?: @""];
+                for (NSString *member in members) {
+                    if ([member containsString:groupSegment] &&
+                        [[member lastPathComponent] hasPrefix:@"SecureStorage.data"]) {
+                        hasSession = YES; break;
+                    }
+                }
+                if (!hasSession) [missingMembers addObject:[gid stringByAppendingString:@" SecureStorage.data"]];
+            }
+        }
+    }
+    return missingMembers;
 }
 
 // ============================================================
@@ -5184,12 +5171,32 @@ static UIButton *CIBoxButton(NSString *title, UIColor *textColor, UIColor *borde
 // spoof config; if the key is expired we refuse to generate a NEW identity
 // (Change Device) and kick the user back to the Login screen.
 //
-// ⚠ CONFIG: set these two before building. kLicenseSecret MUST be identical
-//    to HIOS_SECRET in the server's lib.php. kLicenseBaseURL is your hosting
-//    folder URL (must end with a slash).
-static NSString *const kLicenseBaseURL = @"https://flightmy.info/";
-// Secret obfuscated (bytes XOR 0x37, assembled at runtime) so `strings`/grep on
-// the binary can't recover it. Value MUST equal HIOS_SECRET in the server lib.php.
+// Panel key hiện tại dùng RSA cho API client. Secret HMAC phía dưới chỉ ký
+// token nội bộ cho tweak, không dùng để xác thực phản hồi của web.
+static NSString *const kLicenseBaseURL = @"https://babyboo.space/key-panel/";
+static NSString *const kLicBackend = @"_ci_lic_backend";
+static NSString *const kLicBackendValue = @"babyboo-win-v1";
+
+// RSA 3072 public key của /key-panel/public_key.php, dạng PKCS#1 DER.
+// Pin key để phản hồi license không phụ thuộc một public key tải qua mạng.
+static SecKeyRef ci_panelVerificationKey(void) {
+    static SecKeyRef key = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *b64 =
+            @"MIIBigKCAYEAzVSHFfCDCZtpWUn3PpGf9oOzBZyUgL1lCBUAInTWJCHMri9m25cWLFdf93c2f5Zuux9AHPYE6FYgytX2bLmGjIJXs/WYztLsBUjyOksAXKhS0bpLyF4XP7zvRmQcfoyFk3SjojexxBvp+SFGc5waLO63CMLyuvKHjXdExu2uF56OKYoz0Bp0pcmqNQF8Dk7chkM0tNFLJXQ/FStt9Z4QHaMGTvqFYpwyVkRGeI4Vjr/74A64uQ87Ak0cQMWnpWNw2us507cjDNmZ4yx/1Ca8gtMuanFMJKtMr6DT4O+hAdazp3Igj7cq2frsbZPGY/n9ZJWatCyA2oMCUPQVIpGtLYajqpn53MfiFEpDpe88Mte7Df41hdrA6dxXsxO4/oheb01yhu99DX78Wnj5asZhunttop1Jaij9ycKn+CQbNKRJlxC0H877bgiMJck9pJrlY20CmfhjoKkxPjISlIeDeExoKaUeFPSrlv3/ezd6zoM1b/fYlzntjtKheYMftPUJAgMBAAE=";
+        NSData *der = [[NSData alloc] initWithBase64EncodedString:b64 options:0];
+        NSDictionary *attrs = @{ (__bridge id)kSecAttrKeyType: (__bridge id)kSecAttrKeyTypeRSA,
+                                 (__bridge id)kSecAttrKeyClass: (__bridge id)kSecAttrKeyClassPublic,
+                                 (__bridge id)kSecAttrKeySizeInBits: @3072 };
+        if (der.length)
+            key = SecKeyCreateWithData((__bridge CFDataRef)der,
+                                       (__bridge CFDictionaryRef)attrs, NULL);
+    });
+    return key;
+}
+// Secret cũ chỉ dùng chung với tweak để ký token spoof nội bộ; API panel RSA
+// không dùng secret này.
 static NSString *ci_licSecret(void) {
     static NSString *s = nil; static dispatch_once_t o;
     dispatch_once(&o, ^{
@@ -5313,7 +5320,8 @@ static void ci_licSet(NSString *k, id v, NSUserDefaults *ud) {
     [[NSFileManager defaultManager] createDirectoryAtPath:@"/var/jb/etc/changeinfoios"
         withIntermediateDirectories:YES attributes:nil error:nil];
     [hwid writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    cached = hwid;
+    // API của panel yêu cầu device là SHA-256 hex (64 ký tự).
+    cached = [self sha256Hex:[@"HIOSv3|" stringByAppendingString:hwid]];
     return cached;
 }
 
@@ -5368,6 +5376,7 @@ static void ci_licSet(NSString *k, id v, NSUserDefaults *ud) {
 }
 
 - (BOOL)isLicenseValidCached {
+    if (![ci_licGet(kLicBackend, [self lstore]) isEqual:kLicBackendValue]) return NO;
     NSDate *e = [self expiryDate];
     if (!e || [e timeIntervalSinceNow] <= 0) return NO;          // expired/none
     // require a successful online check within the grace window
@@ -5396,7 +5405,8 @@ static void ci_licSet(NSString *k, id v, NSUserDefaults *ud) {
     CIConfigManager *cm = [CIConfigManager shared];
     NSDate *e = [self expiryDate];
     long lastOK = (long)[ci_licGet(kLicLastOK, [self lstore]) doubleValue];
-    if (e && [e timeIntervalSinceNow] > 0 && lastOK > 0) {
+    if ([ci_licGet(kLicBackend, [self lstore]) isEqual:kLicBackendValue] &&
+        e && [e timeIntervalSinceNow] > 0 && lastOK > 0) {
         // Token epoch = MIN(license expiry, lastSuccessfulCheck + offline grace).
         // The spoof token itself stops validating once the offline grace lapses,
         // so a revoked/expired user can't keep spoofing offline past the window,
@@ -5420,20 +5430,24 @@ static void ci_licSet(NSString *k, id v, NSUserDefaults *ud) {
 
 - (void)validateKey:(NSString *)key
           completion:(void(^)(BOOL, NSString *, NSString *))completion {
-    // Uppercase-normalize → keys are case-insensitive (server uppercases too),
-    // so the login field no longer needs a forced-caps keyboard.
-    // Empty key is allowed: that's a DEVICE-LOGIN (server resolves the key
-    // bound to this hardware UDID → enables auto-login after reinstall).
     key = [[key stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] uppercaseString];
+    // Panel hiện tại yêu cầu key tường minh; không hỗ trợ device-login key rỗng.
+    NSRegularExpression *keyPattern = [NSRegularExpression
+        regularExpressionWithPattern:@"^[A-Z0-9_-]{3,40}$" options:0 error:nil];
+    if (![keyPattern firstMatchInString:key options:0 range:NSMakeRange(0, key.length)]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) completion(NO, @"need_key", @"Nhập key từ panel quản lý để đăng nhập.");
+        });
+        return;
+    }
+    NSString *device = [[self deviceUDID] lowercaseString];
+    NSString *nonce = [[[[NSUUID UUID] UUIDString]
+        stringByReplacingOccurrencesOfString:@"-" withString:@""] lowercaseString];
+    long long ts = (long long)[[NSDate date] timeIntervalSince1970];
+    NSString *body = [NSString stringWithFormat:@"key=%@&device=%@&nonce=%@&ts=%lld",
+        [self urlEnc:key], [self urlEnc:device], [self urlEnc:nonce], ts];
 
-    NSString *udid  = [self deviceUDID];
-    NSString *nonce = [[NSUUID UUID] UUIDString];
-    long ts = (long)[[NSDate date] timeIntervalSince1970];
-
-    NSString *body = [NSString stringWithFormat:@"key=%@&udid=%@&nonce=%@&ts=%ld",
-        [self urlEnc:key], [self urlEnc:udid], [self urlEnc:nonce], ts];
-
-    NSURL *url = [NSURL URLWithString:[kLicenseBaseURL stringByAppendingString:@"check.php"]];
+    NSURL *url = [NSURL URLWithString:[kLicenseBaseURL stringByAppendingString:@"win_check.php"]];
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
     req.HTTPMethod = @"POST";
     req.timeoutInterval = 12.0;
@@ -5447,50 +5461,85 @@ static void ci_licSet(NSString *k, id v, NSUserDefaults *ud) {
             dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(ok, st, e); });
         };
         if (err || !data) { done(NO, @"network", @"Không kết nối được máy chủ"); return; }
+        if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
+            NSInteger httpStatus = ((NSHTTPURLResponse *)resp).statusCode;
+            if (httpStatus == 404) {
+                done(NO, @"server_missing", @"Máy chủ chưa có win_check.php tại URL cấu hình. Không phải key sai.");
+                return;
+            }
+            if (httpStatus != 200) {
+                done(NO, httpStatus >= 500 ? @"network" : @"server_error",
+                     [NSString stringWithFormat:@"Máy chủ key trả HTTP %ld.", (long)httpStatus]);
+                return;
+            }
+        }
         id j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        if (![j isKindOfClass:[NSDictionary class]]) { done(NO, @"network", @"Phản hồi lỗi"); return; }
-
-        // Verify HMAC signature so a forged/MITM 'ok' is rejected.
-        BOOL ok       = [j[@"ok"] boolValue];
-        NSString *st  = j[@"status"] ?: @"";
-        NSString *exp = j[@"expiry"] ?: @"";
-        NSInteger dl  = [j[@"daysLeft"] integerValue];
-        long rts      = [j[@"ts"] longValue];
-        NSString *rn  = j[@"nonce"] ?: @"";
-        NSString *sig = j[@"sig"] ?: @"";
-        NSString *canon = [NSString stringWithFormat:@"%@|%@|%@|%ld|%ld|%@",
-            ok ? @"1" : @"0", st, exp, (long)dl, rts, rn];
-        NSString *want = [self hmac:canon];
-        if (![rn isEqualToString:nonce] || ![want isEqualToString:sig]) {
-            done(NO, @"bad_sig", @"Chữ ký máy chủ không hợp lệ"); return;  // anti-forgery
+        if (![j isKindOfClass:[NSDictionary class]] ||
+            ![j[@"ok"] isKindOfClass:[NSNumber class]] ||
+            ![j[@"status"] isKindOfClass:[NSString class]] ||
+            ![j[@"expiry"] isKindOfClass:[NSNumber class]] ||
+            ![j[@"key"] isKindOfClass:[NSString class]] ||
+            ![j[@"device"] isKindOfClass:[NSString class]] ||
+            ![j[@"nonce"] isKindOfClass:[NSString class]] ||
+            ![j[@"issued"] isKindOfClass:[NSNumber class]] ||
+            ![j[@"sig"] isKindOfClass:[NSString class]]) {
+            done(NO, @"bad_sig", @"Phản hồi key không đúng định dạng có chữ ký."); return;
+        }
+        BOOL ok = [j[@"ok"] boolValue];
+        NSString *st = j[@"status"];
+        long long expiry = [j[@"expiry"] longLongValue];
+        long long issued = [j[@"issued"] longLongValue];
+        NSString *returnedKey = j[@"key"];
+        NSString *returnedDevice = j[@"device"];
+        NSString *returnedNonce = j[@"nonce"];
+        NSData *signature = [[NSData alloc] initWithBase64EncodedString:j[@"sig"] options:0];
+        NSString *canonical = [NSString stringWithFormat:@"bca1\n%@\n%@\n%lld\n%@\n%@\n%@\n%lld",
+            ok ? @"1" : @"0", st, expiry, returnedKey, returnedDevice, returnedNonce, issued];
+        NSData *message = [canonical dataUsingEncoding:NSUTF8StringEncoding];
+        SecKeyRef verifyKey = ci_panelVerificationKey();
+        BOOL signatureOK = verifyKey && signature.length &&
+            SecKeyVerifySignature(verifyKey, kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA256,
+                                  (__bridge CFDataRef)message, (__bridge CFDataRef)signature, NULL);
+        if (!signatureOK || ![returnedKey isEqualToString:key] ||
+            ![returnedDevice isEqualToString:device] || ![returnedNonce isEqualToString:nonce] ||
+            issued < ts - 300 || issued > ts + 300) {
+            done(NO, @"bad_sig", @"Chữ ký hoặc nội dung phản hồi key không hợp lệ."); return;
         }
 
-        if (ok) {
+        if (ok && [st isEqualToString:@"valid"] && expiry > ts) {
+            NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
+            fmt.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+            fmt.timeZone = [NSTimeZone timeZoneWithAbbreviation:@"UTC"];
+            fmt.dateFormat = @"yyyy-MM-dd'T'HH:mm:ss'Z'";
+            NSString *exp = [fmt stringFromDate:[NSDate dateWithTimeIntervalSince1970:expiry]];
             NSUserDefaults *ud = [self lstore];
-            // v4.1.9: write to the DURABLE store (+ NSUserDefaults mirror). Writing
-            // only to NSUserDefaults never reached disk on this app, so the license
-            // vanished on the next app start / respring.
             ci_licSet(kLicKey,    key,  ud);
             ci_licSet(kLicExpiry, exp,  ud);
-            ci_licSet(kLicUDID,   udid, ud);
+            ci_licSet(kLicUDID,   device, ud);
             ci_licSet(kLicLastOK, @([[NSDate date] timeIntervalSince1970]), ud);
+            ci_licSet(kLicBackend, kLicBackendValue, ud);
             [ud synchronize];
+            NSDictionary *saved = [NSDictionary dictionaryWithContentsOfFile:kLicStorePath];
+            if (![saved[kLicKey] isEqual:key] || ![saved[kLicExpiry] isEqual:exp] ||
+                ![saved[kLicUDID] isEqual:device] ||
+                ![saved[kLicBackend] isEqual:kLicBackendValue] ||
+                ![saved[kLicLastOK] respondsToSelector:@selector(doubleValue)] ||
+                [saved[kLicLastOK] doubleValue] <= 0) {
+                done(NO, @"storage", @"Key hợp lệ nhưng máy chưa lưu được phiên đăng nhập. Hãy thử lại.");
+                return;
+            }
             done(YES, st, nil);
         } else {
-            // Hard-deny from the server (revoked / expired / wrong_device): drop
-            // the cached license so isLicenseValidCached fails and the tweak token
-            // is cleared. Revocation now bites even if the user later goes offline
-            // (previously the 48h grace + cached expiry let a revoked user keep
-            // spoofing). "network"/"bad_sig" etc. are NOT cleared — keep grace.
             if ([st isEqualToString:@"revoked"] || [st isEqualToString:@"expired"] ||
-                [st isEqualToString:@"wrong_device"]) {
+                [st isEqualToString:@"wrong_device"] || [st isEqualToString:@"not_found"]) {
                 NSUserDefaults *ud = [self lstore];
                 ci_licSet(kLicExpiry, nil, ud);
                 ci_licSet(kLicLastOK, nil, ud);
+                ci_licSet(kLicBackend, nil, ud);
                 [ud synchronize];
-                [self writeTweakToken];   // expiry gone → clears the tweak token
+                [self writeTweakToken];
             }
-            done(NO, st, [self msgForStatus:st]);
+            done(NO, st, ok ? @"Ngày hết hạn từ máy chủ không hợp lệ." : [self msgForStatus:st]);
         }
     }] resume];
 }
@@ -5504,15 +5553,13 @@ static void ci_licSet(NSString *k, id v, NSUserDefaults *ud) {
 }
 
 - (void)recheckWithCompletion:(void(^)(BOOL, NSString *))completion {
-    // v4.1.9: send the STORED key when we have one. Sending an empty key makes the
-    // server resolve the key by hardware UDID, which can return an OLDER key still
-    // bound to this device (e.g. the expired one the user just replaced) → the
-    // Change Device gate then reported "Key hết hạn" right after a successful
-    // activation. Empty key remains the fallback (device-login after a reinstall).
+    // Panel mới xác thực bằng key đã lưu; key rỗng cần nhập lại trong Login.
     NSString *k = [self storedKey] ?: @"";
     [self validateKey:k completion:^(BOOL ok, NSString *st, NSString *e) {
-        // network error → keep cached state (offline grace decides elsewhere)
-        if (completion) completion(ok || [st isEqualToString:@"network"] , st);
+        // Mất mạng chỉ dùng phiên đã ký còn trong hạn offline; không mở main
+        // cho máy chưa từng đăng nhập key ở backend này.
+        BOOL cachedOffline = [st isEqualToString:@"network"] && [self isLicenseValidCached];
+        if (completion) completion(ok || cachedOffline, st);
     }];
 }
 
@@ -5536,6 +5583,7 @@ static void ci_licSet(NSString *k, id v, NSUserDefaults *ud) {
     ci_licSet(kLicKey,    nil, ud);
     ci_licSet(kLicExpiry, nil, ud);
     ci_licSet(kLicLastOK, nil, ud);
+    ci_licSet(kLicBackend, nil, ud);
     [ud synchronize];
     [self writeTweakToken];   // expiry now gone → clears the tweak token (no spoof)
 }
@@ -5576,7 +5624,7 @@ static void ci_licSet(NSString *k, id v, NSUserDefaults *ud) {
     [self.view addSubview:sub]; y += 50;
 
     _keyField = [[UITextField alloc] initWithFrame:CGRectMake(M, y, W-2*M, 52)];
-    _keyField.placeholder = @"HIOS-XXXX-XXXX-XXXX";
+    _keyField.placeholder = @"BCA-XXXX-XXXX-XXXX";
     _keyField.textAlignment = NSTextAlignmentCenter;
     _keyField.font = [UIFont fontWithName:@"Menlo" size:18] ?: [UIFont systemFontOfSize:18];
     _keyField.backgroundColor = [CITheme card];
@@ -5629,7 +5677,11 @@ static void ci_licSet(NSString *k, id v, NSUserDefaults *ud) {
     [[CILicenseManager shared] validateKey:key completion:^(BOOL ok, NSString *st, NSString *e) {
         [self->_spin stopAnimating]; self->_loginBtn.enabled = YES;
         if (ok) {
-            [[CILicenseManager shared] writeTweakToken];   // sign config for the tweak
+            if (![[CILicenseManager shared] writeTweakToken]) {
+                self->_statusLbl.textColor = [CITheme red];
+                self->_statusLbl.text = @"Key hợp lệ nhưng chưa ghi được token cho tweak. Kiểm tra quyền ghi config rồi thử lại.";
+                return;
+            }
             NSInteger d = [[CILicenseManager shared] daysLeft];
             self->_statusLbl.textColor = [CITheme green];
             self->_statusLbl.text = [NSString stringWithFormat:@"✓ Kích hoạt thành công — còn %ld ngày", (long)d];
@@ -10204,14 +10256,16 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
                 msg:@"Danh sách app hợp lệ đang rỗng (chưa chọn, hoặc config hỏng). Vào mục 1 để chọn app cần reset dữ liệu."];
         return;
     }
-    // v2.7.1 — RRS backup: user-ticked rrsBundles + ALWAYS Safari + Maps +
-    // Weather (matches the same kSystemAlwaysInclude as Change Device so
-    // restore can replay browser cookies + Maps saved places + Weather
-    // saved cities to land back on the original profile state).
+    // Backup mọi app sắp bị Change; lựa chọn RRS riêng không được bỏ sót acc.
     NSMutableArray<NSString *> *rrsBidsM = [NSMutableArray array];
     if (backup) {
         NSArray<NSString *> *userRrs = [[CIConfigManager shared] rrsBundles] ?: @[];
-        [rrsBidsM addObjectsFromArray:userRrs];
+        for (id raw in userRrs) {
+            if ([raw isKindOfClass:[NSString class]] && [(NSString *)raw length] &&
+                ![rrsBidsM containsObject:raw]) [rrsBidsM addObject:raw];
+        }
+        for (NSString *bid in resetBids)
+            if (![rrsBidsM containsObject:bid]) [rrsBidsM addObject:bid];
         NSArray<NSString *> *kSystemAlwaysInclude = @[
             @"com.apple.mobilesafari",
             @"com.apple.Maps",
@@ -10249,14 +10303,11 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
     // filters at runtime; it only confirms the baked package filters exist, are
     // well-formed (Mode="Any", non-empty Bundles, real regular file not a symlink) and
     // cover the INJECTABLE target we gate on.
-    // IMPORTANT: require ONLY the injectable target (Zalo) — NOT every user-selected /
-    // persisted bundle. Selecting a non-baked app (e.g. WhatsApp) or a persisted
-    // always-include (Safari/Maps, which the CT filter intentionally omits) must NOT
-    // block the whole Zalo change: those apps are wipe-only and simply won't get the
-    // MG/CT spoof. Passing the full resetBids here was a false-abort regression.
-    NSArray<NSString *> *gateBids = [resetBids containsObject:kZaloBID] ? @[kZaloBID] : @[];
-    BOOL filterVerified = ci_staticFilterVerify(CITweakFilterPath(), gateBids) &&
-                          ci_staticFilterVerify(CICTTweakFilterPath(), gateBids);
+    // Zalo được kiểm tra sớm; các app được chọn khác sẽ được kiểm tra tiếp bên
+    // dưới. App hệ thống dùng luồng dọn riêng và không cần CT filter.
+    NSArray<NSString *> *zaloGateBids = [resetBids containsObject:kZaloBID] ? @[kZaloBID] : @[];
+    BOOL filterVerified = ci_staticFilterVerify(CITweakFilterPath(), zaloGateBids) &&
+                          ci_staticFilterVerify(CICTTweakFilterPath(), zaloGateBids);
     if ([resetBids containsObject:kZaloBID]) {
         NSFileManager *fm = [NSFileManager defaultManager];
         NSMutableArray<NSString *> *missing = [NSMutableArray array];
@@ -10332,6 +10383,64 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
         zTarget.bundlePath = zBundlePath;         // fresh, existence-verified above
         zTarget.containerPath = zContainerPath;   // fresh, existence-verified above
     }
+
+    // Mọi app người dùng chọn phải có container hiện hành và có mặt trong cả
+    // hai filter. Nếu không, việc xóa dữ liệu sẽ không tạo ra hồ sơ thiết bị
+    // mới trong app đó. Không dựa vào CIAppLister cache để chọn đường dẫn xóa.
+    NSMutableArray<NSString *> *allGateBids = [NSMutableArray array];
+    NSFileManager *preflightFM = [NSFileManager defaultManager];
+    for (NSString *bid in resetBids) {
+        if ([bid hasPrefix:@"com.apple."]) continue; // system app được dọn riêng
+        if (ci_bundleKeepsLogin(bid)) {
+            [self alert:@"Chưa thay đổi dữ liệu"
+                    msg:[NSString stringWithFormat:@"%@ đang bật giữ đăng nhập. Tắt tùy chọn này trước khi Change Device sạch.", bid]];
+            return;
+        }
+        if (ci_isNoInjectBundle(bid) ||
+            !ci_staticFilterVerify(CITweakFilterPath(), @[bid]) ||
+            !ci_staticFilterVerify(CICTTweakFilterPath(), @[bid])) {
+            [self alert:@"Chưa thay đổi dữ liệu"
+                    msg:[NSString stringWithFormat:@"%@ chưa được cả MG và CT tweak hỗ trợ. Chưa xóa dữ liệu app nào.", bid]];
+            return;
+        }
+        // Wildcard keychain entitlement không đáng tin trên mọi jailbreak.
+        // Chỉ chạy luồng sạch cho app có access group đã khai báo rõ trong
+        // entitlements; app khác cần bổ sung group trước khi cho phép xóa.
+        if (ci_keychainWipeGroupsForBundle(bid).count == 0) {
+            [self alert:@"Chưa thay đổi dữ liệu"
+                    msg:[NSString stringWithFormat:@"%@ chưa có keychain access group được cấu hình để xóa và kiểm tra. Change Device sạch chưa hỗ trợ app này.", bid]];
+            return;
+        }
+        [allGateBids addObject:bid];
+        if ([bid isEqualToString:kZaloBID]) continue; // đã resolve mới ở trên
+
+        id px = ci_applicationProxyForBundle(bid);
+        id bundleURL = [px respondsToSelector:@selector(bundleURL)] ? [px bundleURL] : nil;
+        NSString *bundlePath = [bundleURL respondsToSelector:@selector(path)] ? [bundleURL path] : nil;
+        NSString *execPath = bundlePath.length ? [[NSBundle bundleWithPath:bundlePath] executablePath] : nil;
+        NSString *containerPath = ci_findDataContainerForBundle(bid);
+        if (!bundlePath.length || ![preflightFM fileExistsAtPath:bundlePath] ||
+            !execPath.length || ![preflightFM fileExistsAtPath:execPath] ||
+            !containerPath.length) {
+            [self alert:@"Chưa thay đổi dữ liệu"
+                    msg:[NSString stringWithFormat:@"%@ chưa resolve đủ app, executable và Data container hiện hành. Chưa xóa dữ liệu app nào.", bid]];
+            return;
+        }
+        CIAppInfo *target = nil;
+        for (CIAppInfo *a in targets) {
+            if ([a.bundleID isEqualToString:bid]) { target = a; break; }
+        }
+        if (!target) {
+            target = [CIAppInfo new];
+            target.bundleID = bid;
+            target.name = bid;
+            [targets addObject:target];
+            [names addObject:bid];
+        }
+        target.bundlePath = bundlePath;
+        target.containerPath = containerPath;
+    }
+    NSArray<NSString *> *gateBids = [allGateBids copy];
 
     NSString *note = _noteField.text ?: @"";
     NSString *title = backup ? @"Đang lưu RRS + Change dữ liệu..." : @"Bắt đầu change dữ liệu...";
@@ -10445,6 +10554,29 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
             NSLog(@"[ChangeInfoIos] Step 0 (backup) done BEFORE wipe");
         }
 
+        // Backup có thể kéo dài; xác nhận lại mọi Data container ngay trước
+        // khi đổi danh tính. Nếu đường dẫn đã đổi, dừng khi dữ liệu vẫn nguyên.
+        for (CIAppInfo *a in fullTargets) {
+            NSString *liveContainer = ci_findDataContainerForBundle(a.bundleID);
+            if (!a.containerPath.length || ![liveContainer isEqualToString:a.containerPath]) {
+                NSString *failedBid = a.bundleID ?: @"(không rõ)";
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self dismissHUD:hud completion:^{
+                        [self alert:@"Chưa thay đổi dữ liệu"
+                                msg:[NSString stringWithFormat:@"Data container của %@ đã đổi hoặc không thể xác minh. Chưa đổi danh tính và chưa xóa dữ liệu.", failedBid]];
+                    }];
+                });
+                if (bgTask != UIBackgroundTaskInvalid) {
+                    UIBackgroundTaskIdentifier t = bgTask;
+                    bgTask = UIBackgroundTaskInvalid;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [[UIApplication sharedApplication] endBackgroundTask:t];
+                    });
+                }
+                return;
+            }
+        }
+
         // killApp: terminate a target app via killall(exec) + pkill(bundle-path).
         // Defined here (moved up from Step 2) so the PRE-KILL below can run BEFORE
         // any identity/contacts mutation.
@@ -10487,14 +10619,9 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
         };
 
         // ZCH-01 FIX: PRE-KILL every target BEFORE we publish the new identity or
-        // seed Contacts. ci_randomizeIdentities() saves config → posts the Darwin
-        // ReloadPrefs notify, which the tweak's notify_cb reloads LIVE inside any
-        // running target (Zalo). If Zalo were still alive here it would (a) see the
-        // NEW identity inside its OLD/logged-in session, and (b) via kept Contacts
-        // permission, sync the freshly-seeded contacts into the OLD account. Killing
-        // first closes that window so the new profile only ever appears on a clean
-        // cold-start. (Backup at Step 0 already ran; container files persist across
-        // the kill, so the snapshot is unaffected.)
+        // publish the new identity. writeTweakToken/save posts ReloadPrefs, so
+        // a live target would otherwise see a NEW identity in its OLD session.
+        // Contacts are seeded only after the pre-wipe gate and container wipe.
         for (CIAppInfo *a in fullTargets) { killApp(a); }
         [NSThread sleepForTimeInterval:0.4];
 
@@ -10504,10 +10631,11 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
                   title:@"Tạo thông tin giả mới"
                subtitle:@"Sinh Serial, UDID, IMEI, IDFA, MAC mới…"];
         [NSThread sleepForTimeInterval:1.5];
+        CIConfigManager *cm = [CIConfigManager shared];
+        NSDictionary *priorConfig = [[cm config] copy];
         ci_randomizeIdentities();
         NSLog(@"[ChangeInfoIos] Step 1 done: fake identities generated");
-        NSUInteger seededContacts = ci_seedRandomContacts();
-        NSLog(@"[ChangeInfoIos] Step 1 contacts seeded: %lu", (unsigned long)seededContacts);
+        NSUInteger seededContacts = 0;
 
         // CODEX P0-1/P0-2 — STAGE + SAVE + EXACT READ-BACK the CRITICAL tweak-consumed
         // config BEFORE the destructive wipe, AND re-gate the shipped filter. Previously
@@ -10520,7 +10648,6 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
         // ran; NO container data wiped yet → aborting here is non-destructive.) counter +
         // one-shot nonce + deadline are generated HERE so the config values and the
         // container stamps written during the wipe are identical.
-        CIConfigManager *cm = [CIConfigManager shared];
         NSArray *allBids = [fullTargets valueForKey:@"bundleID"];
         long long counter = (long long)[[NSDate date] timeIntervalSince1970];
         long long wipeDeadline = (long long)([[NSDate date] timeIntervalSince1970] + 7200);   // 2h one-shot window
@@ -10544,25 +10671,51 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
         // config keys are set so the token covers the FINAL config.
         [[CILicenseManager shared] writeTweakToken];
 
-        BOOL mirrorSaved = [cm save];
+        BOOL configSaved = [cm save];
         BOOL cfgReadback = ci_criticalConfigReadback(cm, allBids, wipeGen, counter, wipeDeadline);
         // CODEX P0-1 — RE-VERIFY the shipped filter here and GATE the wipe on it: if the
         // filter was swapped/deleted between preflight and now, we must NOT wipe (the
         // tweak would not inject → data loss for nothing). gateBids = injectable target only.
         BOOL filterOK = ci_syncTweakFilterForApps(fullTargets, gateBids);
-        if (!mirrorSaved || !cfgReadback || !filterOK) {
-            NSLog(@"[ChangeInfoIos] PRE-WIPE ABORT: mirrorSaved=%d cfgReadback=%d filterOK=%d", mirrorSaved, cfgReadback, filterOK);
+        // Một restore transaction còn sót sẽ replay keychain cũ và vô hiệu hóa
+        // one-shot mới. Xóa + xác nhận toàn bộ flag trước khi xóa container.
+        BOOL restoreFlagsOK = YES;
+        if (configSaved && cfgReadback && filterOK) {
+            for (CIAppInfo *a in fullTargets) {
+                NSString *bid = [a.bundleID stringByReplacingOccurrencesOfString:@"'" withString:@""];
+                if (!bid.length) { restoreFlagsOK = NO; continue; }
+                int rc = ci_run([[NSString stringWithFormat:
+                    @"f='/var/jb/etc/changeinfoios/restore_%@.flag'; d='/var/jb/etc/changeinfoios/dump_%@.plist'; "
+                    @"rm -f \"$f\" \"$d\" 2>/dev/null && [ ! -e \"$f\" ] && [ ! -e \"$d\" ]",
+                    bid, bid] UTF8String]);
+                if (rc != 0) {
+                    restoreFlagsOK = NO;
+                    NSLog(@"[ChangeInfoIos] restore flags not cleared: %@ rc=%d", a.bundleID, rc);
+                }
+            }
+        }
+        if (!configSaved || !cfgReadback || !filterOK || !restoreFlagsOK) {
+            NSLog(@"[ChangeInfoIos] PRE-WIPE ABORT: configSaved=%d cfgReadback=%d filterOK=%d restoreFlagsOK=%d",
+                  configSaved, cfgReadback, filterOK, restoreFlagsOK);
+            // Config đã có thể được publish bởi writeTweakToken/save. Phục hồi
+            // cả bản trong bộ nhớ lẫn bản tweak đọc trước khi báo hủy.
+            NSMutableDictionary *liveConfig = [cm config];
+            [liveConfig removeAllObjects];
+            [liveConfig addEntriesFromDictionary:priorConfig];
+            BOOL rollbackOK = [cm save];
             NSMutableArray<NSString *> *why = [NSMutableArray array];
-            if (!mirrorSaved) [why addObject:@"ghi mirror config thất bại"];
+            if (!configSaved) [why addObject:@"ghi/đọc lại config local hoặc mirror thất bại"];
             if (!cfgReadback) [why addObject:@"đọc-lại config (identity/token/target/one-shot) KHÔNG khớp"];
             if (!filterOK)    [why addObject:@"shipped filter đổi/xoá/hỏng cấu trúc — tweak sẽ KHÔNG inject app target"];
+            if (!restoreFlagsOK) [why addObject:@"không xóa/xác minh được restore flag cũ"];
             NSString *whyMsg = [why componentsJoinedByString:@"; "];
             dispatch_async(dispatch_get_main_queue(), ^{
                 [self dismissHUD:hud completion:^{
                     [self alert:@"Chưa xoá dữ liệu"
                             msg:[NSString stringWithFormat:
                                  @"KHÔNG xoá dữ liệu app (tránh mất dữ liệu cho một thay đổi tweak chưa dùng được).\n"
-                                 @"Lý do: %@.\nKiểm tra /var/jb/etc/changeinfoios/ + filter DynamicLibraries rồi thử lại.", whyMsg]];
+                                  @"Lý do: %@.\nHoàn tác config: %@. Kiểm tra /var/jb/etc/changeinfoios/ + filter DynamicLibraries rồi thử lại.",
+                                  whyMsg, rollbackOK ? @"đã ghi" : @"THẤT BẠI — cần kiểm tra thủ công"]];
                 }];
             });
             if (bgTask != UIBackgroundTaskInvalid) {
@@ -10590,6 +10743,7 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
         NSUInteger attempted = 0;     // ITEM 5: display index (advances every iteration)
         NSMutableArray<NSString *> *wipeFailed = [NSMutableArray array];   // CODEX P0-4: "Name (reason)" list
         NSMutableArray<NSString *> *wipedNames = [NSMutableArray array];   // CODEX P0-4: only VERIFIED-wiped apps
+        NSMutableSet<NSString *> *wipedBids = [NSMutableSet set];
         // counter + wipeGen (one-shot nonce) were generated + persisted in the pre-wipe
         // staging block above and read back from the mirror, so the container stamps the
         // wipe writes below MATCH the config the tweak will read. (Reused here.)
@@ -10597,17 +10751,15 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
         // (killApp block defined above Step 1 for the ZCH-01 pre-kill; reused here.)
 
         for (CIAppInfo *a in fullTargets) {
-            // A completed restore leaves its shared transaction readable because
-            // the sandboxed target cannot delete /var/jb. Change Device must disarm
-            // it before wiping NSUserDefaults, or the next launch can replay the OLD
-            // account and suppress the newly-armed one-shot reset.
-            NSString *pendingBid = [a.bundleID stringByReplacingOccurrencesOfString:@"'" withString:@""];
-            if (pendingBid.length) {
-                ci_run([[NSString stringWithFormat:
-                    @"rm -f '/var/jb/etc/changeinfoios/restore_%@.flag' '/var/jb/etc/changeinfoios/dump_%@.plist' 2>/dev/null",
-                    pendingBid, pendingBid] UTF8String]);
+            // Container có thể đổi giữa preflight và thời điểm xóa (app được
+            // cài lại/cập nhật). Không xóa một UUID đã cũ rồi báo thành công.
+            NSString *liveContainer = ci_findDataContainerForBundle(a.bundleID);
+            if (!a.containerPath.length || ![liveContainer isEqualToString:a.containerPath]) {
+                attempted++;
+                [wipeFailed addObject:[NSString stringWithFormat:@"%@ (Data container đã đổi hoặc không resolve được)",
+                                       a.name ?: a.bundleID]];
+                continue;
             }
-            if (!a.containerPath.length) continue;
             attempted++;
             NSString *sub = [NSString stringWithFormat:@"%lu/%lu — %@",
                 (unsigned long)attempted, (unsigned long)totalApps, a.name ?: a.bundleID];
@@ -10651,18 +10803,12 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
             // effort; NOT part of subsOK — see scope note above / result UI.)
             ci_wipeAppExtensions(a.bundleID);
             ci_wipeAppGroups(a.bundleID);   // shared App Group data (fresh-install clean)
-            // 4.3.47: xoa persist fingerprint (Firebase ID + Backup profile +
-            // Analytics plists) + pre-populate app-group plist voi RANDOM
-            // firebase.userid. Zalo re-launch khong tai tao old userid tu
-            // Firebase keychain cache → Zalo server thay "fresh install device"
-            // moi Change Device → khong map 2 account cung device → khong ban.
-            ci_resetAppFingerprint(a.bundleID, a.containerPath);
             // 4.3.27: HOST-side keychain wipe (wildcard access) — the reliable clean.
             // The tweak's in-app one-shot was proven to LEAVE the old device-id items
             // behind (12 shared + 2 extension-group items survived, verified in
             // keychain-2.db). Do it here, synchronously, while the app is killed, so
             // the device is keychain-clean before it relaunches. Skips keep-login apps.
-            ci_hostWipeKeychainForBundle(a.bundleID);
+            int keychainRc = ci_hostWipeKeychainForBundle(a.bundleID);
             // v2.5.39: write marker inside Documents/ so iOS sandbox lets the file land
             // (host's writeToFile: to another container ROOT silently fails). Shell echo
             // via the privileged ci_run bypasses the cross-container NSFileManager check.
@@ -10705,14 +10851,16 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
             if (!subsOK)              [rsn addObject:@"thư mục chưa sạch (rm/mkdir/enumerate)"];
             if (!lastWipeMarkerExact) [rsn addObject:@".ci_last_wipe sai counter / không ghi được"];
             if (!genMarkerExact)      [rsn addObject:@".ci_gen sai (one-shot keychain sẽ KHÔNG chạy)"];
-            if (subsOK && lastWipeMarkerExact && genMarkerExact) {
+            if (keychainRc < 0)       [rsn addObject:@"keychain chưa xóa/xác minh"];
+            if (subsOK && lastWipeMarkerExact && genMarkerExact && keychainRc >= 0) {
                 wiped++;
                 [wipedNames addObject:(a.name ?: a.bundleID)];
+                [wipedBids addObject:a.bundleID];
             } else {
                 [wipeFailed addObject:[NSString stringWithFormat:@"%@ (%@)",
                     a.name ?: a.bundleID, [rsn componentsJoinedByString:@"; "]]];
-                NSLog(@"[ChangeInfoIos] wipe PARTIAL for %@: subsOK=%d lastWipeMarkerExact=%d genMarkerExact=%d — NOT counted",
-                      a.bundleID, subsOK, lastWipeMarkerExact, genMarkerExact);
+                NSLog(@"[ChangeInfoIos] wipe PARTIAL for %@: subsOK=%d lastWipeMarkerExact=%d genMarkerExact=%d keychainRc=%d — NOT counted",
+                      a.bundleID, subsOK, lastWipeMarkerExact, genMarkerExact, keychainRc);
             }
         }
         // DO NOT restart tccd here. EVERY kill signal (-9 AND plain SIGTERM)
@@ -10724,6 +10872,8 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
         NSLog(@"[ChangeInfoIos] Step 2 done: VERIFIED-wiped %lu/%lu apps (PARTIAL/failed=%lu: %@)",
               (unsigned long)wiped, (unsigned long)attempted, (unsigned long)wipeFailed.count,
               wipeFailed.count ? [wipeFailed componentsJoinedByString:@", "] : @"none");
+        seededContacts = ci_seedRandomContacts();
+        NSLog(@"[ChangeInfoIos] contacts seeded after preflight/wipe: %lu", (unsigned long)seededContacts);
 
         // Step 3: Clean detection caches + Safari/WebKit deep wipe + save counters
         [self updateHUD:hud step:(backup ? 4 : 3) total:totalSteps
@@ -10746,7 +10896,15 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
         // pasteboard changeCount. Apps fingerprint stale state across multiple
         // signal sources; container wipe alone leaves the device clearly
         // identifiable as "the same device that used account X yesterday".
-        ci_wipeCrossAppResidue(fullTargets);
+        NSMutableArray<CIAppInfo *> *verifiedTargets = [NSMutableArray array];
+        for (CIAppInfo *a in fullTargets)
+            if ([wipedBids containsObject:a.bundleID]) [verifiedTargets addObject:a];
+        ci_wipeCrossAppResidue(verifiedTargets);
+
+        // Cross-app wipe dọn App Group/Preferences; tạo firebase.userid mới
+        // SAU bước này, nếu không file vừa seed sẽ bị xóa ngay trong cùng lượt.
+        for (CIAppInfo *a in verifiedTargets)
+            ci_resetAppFingerprint(a.bundleID, a.containerPath);
 
         // DC state — persistent DC token + AppAttest keyId per bundle. The
         // tweak persists these so iOS app suspension + relaunch returns the
@@ -10871,11 +11029,10 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
         // line were removed — injection is honestly reported as UNVERIFIED below.)
 
         [self dismissHUD:hud completion:^{
-            // By the time we reach here the pre-wipe gate PASSED (mirrorSaved &&
+            // By the time we reach here the pre-wipe gate PASSED (configSaved &&
             // cfgReadback && filterOK) — otherwise we returned before any wipe. So config
             // + filter are the AUTHORITATIVE verified signals; the only failure that
             // reaches this UI is a PARTIAL destructive wipe.
-            BOOL zaloGated = [resetBids containsObject:kZaloBID];
             // CODEX P0-4 — never claim "Change thành công". Title: PARTIAL wipe is the
             // only failure that can appear here; otherwise "applied; runtime/keychain
             // UNVERIFIED" (target-agnostic wording — do NOT name Zalo for a non-Zalo run).
@@ -10887,15 +11044,13 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
             NSMutableString *body = [NSMutableString string];
             // CODEX P0-4 — config is the AUTHORITATIVE signal: it was staged + saved +
             // EXACT read-back from the tweak-readable /var/jb mirror BEFORE the wipe.
-            [body appendString:@"✅ Config (identity + target + one-shot gen/counter/deadline + token) đã ghi "
-                               @"+ ĐỌC-LẠI khớp ở /var/jb/etc/changeinfoios/config.plist.\n"];
-            if (zaloGated)
-                [body appendString:@"✅ Shipped filter (MG+CT) STATIC-verified read-only — Zalo có mặt, Mode=Any, regular-file.\n"];
+            [body appendString:@"✅ Config local và mirror đã ghi/đọc lại khớp; identity + target + one-shot gen/counter/deadline + token khớp ở /var/jb/etc/changeinfoios/config.plist.\n"];
+            if (gateBids.count)
+                [body appendString:@"✅ Shipped filter (MG+CT) STATIC-verified read-only cho mọi app đã chọn hỗ trợ inject; Mode=Any, regular-file.\n"];
             else
-                [body appendString:@"ℹ️ Shipped filter STATIC-verified ở mức CẤU TRÚC (Mode=Any, regular-file). "
-                                   @"Không chọn Zalo nên target inject của bạn KHÔNG được gate-verify riêng trong lần này.\n"];
-            [body appendString:@"⚠️ CHƯA xác minh (cần bằng chứng runtime trong app): LOADER (ellekit đã nạp?), "
-                               @"INJECTION (hook sống trong app target?), keychain reset.\n\n"];
+                [body appendString:@"ℹ️ Chỉ chọn app hệ thống: filter được kiểm tra cấu trúc, không có target inject để gate.\n"];
+            [body appendString:@"⚠️ CHƯA xác minh trên app đang chạy: ellekit đã nạp, hook hoạt động, "
+                               @"one-shot trong tweak và App Group/.appex.\n\n"];
             // ITEM 5 + P0-4 — destructive PARTIAL with the REAL per-app reasons.
             if (wipeFailed.count > 0) {
                 [body appendFormat:@"🚨 XOÁ DỮ LIỆU CHƯA TRỌN VẸN: %lu/%lu app KHÔNG xác minh sạch:\n%@\n"
@@ -10913,8 +11068,8 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
             // selection that still contained the failed ones), and state the EXACT scope.
             NSString *wipedMsg = wipedNames.count ? [wipedNames componentsJoinedByString:@", "] : @"(không có)";
             [body appendFormat:@"Đã XÁC MINH xoá %lu/%lu app: %@\n", (unsigned long)wiped, (unsigned long)attempted, wipedMsg];
-            [body appendString:@"(phạm vi xác minh = 5 thư mục main-container: Documents/Library/tmp/StoreKit/SystemData "
-                               @"+ 2 marker; .appex & App-Group wipe là best-effort, CHƯA xác minh)\n\n"];
+            [body appendString:@"(phạm vi xác minh = 5 thư mục main-container, 2 marker và các keychain access group truy cập được; "
+                               @".appex & App Group vẫn chưa xác minh)\n\n"];
             [body appendFormat:@"Danh ba goi y: %lu contact moi\n\n", (unsigned long)seededContacts];
             [body appendFormat:@"Model: %@\niOS: %@\nSerial: %@\nIDFA: %@\nUDID: %@\nIMEI: %@\n\n",
                 model, ios, shortSerial, idfa, shortUDID, imei];
@@ -11032,9 +11187,9 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
         else if ([bid isEqualToString:@"com.apple.Maps"])         displayName = @"Maps";
         else if ([bid isEqualToString:@"com.apple.weather"])      displayName = @"Weather";
         if (dataPath.length == 0) {
-            // Never silently drop a requested account app: the source contract
-            // below must abort before Reset if its live container is unavailable.
-            if (ci_bundleRequiresRRSKeychain(bid)) {
+            // App hệ thống chưa có container thì bỏ qua. App người dùng đã chọn
+            // phải nằm trong kiểm tra nguồn để dừng trước Change nếu bị thiếu.
+            if (![bid hasPrefix:@"com.apple."]) {
                 [n addObject:displayName];
                 [b addObject:bid];
                 [seenBids addObject:bid];
@@ -11166,6 +11321,14 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
         [[NSFileManager defaultManager] removeItemAtPath:tarPath error:nil];
         return NO;
     }
+    // Xác nhận thành phần trong tar trước khi công bố backup.
+    NSArray<NSString *> *missingMembers = ci_missingRRSArchiveMembers(tarPath, b);
+    if (missingMembers.count) {
+        gLastRRSCreateFailure = [NSString stringWithFormat:
+            @"Tar thiếu dữ liệu cần restore: %@", [missingMembers componentsJoinedByString:@", "]];
+        [[NSFileManager defaultManager] removeItemAtPath:tarPath error:nil];
+        return NO;
+    }
     [[CIRRSStore shared] addEntry:e];
     NSLog(@"[ChangeInfoIos] RRS created: uid=%@ rc=%d archive=%llu bytes (apps=%lu)%@",
           e.uid, rc, actualBytes, (unsigned long)e.bundleIDs.count,
@@ -11280,6 +11443,8 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
         NSString *errs = [NSString stringWithContentsOfFile:errLog encoding:NSUTF8StringEncoding error:nil];
         [fmgr removeItemAtPath:errLog error:nil];
         if (errs.length) NSLog(@"[ChangeInfoIos] RRS rebackup tar stderr: %@", errs);
+        NSArray<NSString *> *missingMembers = (rc == 0 && newBytes >= 1024)
+            ? ci_missingRRSArchiveMembers(tarNew, bids) : @[];
 
         // Shrinkage protection. If the new tar is < 50% of the existing
         // tar AND the existing tar was substantial (> 5 MB), the user
@@ -11333,6 +11498,14 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
                     [self alert:@"Cập nhật lỗi"
                             msg:[NSString stringWithFormat:@"❌ Tar lỗi (rc=%d, new=%llu bytes). Snapshot cũ giữ nguyên.",
                                   rc, newBytes]];
+                    return;
+                }
+                if (missingMembers.count) {
+                    [fmgr removeItemAtPath:tarNew error:nil];
+                    [self alert:@"Không cập nhật snapshot"
+                            msg:[NSString stringWithFormat:
+                                 @"Tar mới thiếu %@. Snapshot cũ vẫn được giữ.",
+                                 [missingMembers componentsJoinedByString:@", "]]];
                     return;
                 }
                 if (shrinkageRisk) {
@@ -11406,6 +11579,24 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
         return;
     }
     e.bundleIDs = normalized.array;
+
+    // App phải nạp identity cũ và keychain trước khi đọc phiên đăng nhập.
+    // Kiểm tra license và filter trước khi thay dữ liệu live.
+    if (![[CILicenseManager shared] isLicenseValidCached]) {
+        [self alert:@"Chưa thể restore"
+                msg:@"License cần được xác thực lại trước khi khôi phục môi trường cũ. Chưa có dữ liệu nào bị thay đổi."];
+        return;
+    }
+    for (NSString *bid in e.bundleIDs) {
+        if (!ci_bundleRequiresRRSKeychain(bid)) continue;
+        if (!ci_staticFilterVerify(CITweakFilterPath(), @[bid]) ||
+            !ci_staticFilterVerify(CICTTweakFilterPath(), @[bid])) {
+            [self alert:@"Chưa thể restore"
+                    msg:[NSString stringWithFormat:
+                         @"%@ chưa có đủ MG/CT tweak filter để nạp lại keychain và identity cũ. Chưa có dữ liệu nào bị thay đổi.", bid]];
+            return;
+        }
+    }
 
     // Locate the archive — current builds write .tar (uncompressed) since
     // gzip isn't shipped on rootless. Pre-9a9f9ae backups are .tar.gz but
@@ -12053,6 +12244,8 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
         BOOL configPublishOK = [[CILicenseManager shared] writeTweakToken];
         NSDictionary *publishedConfig = [NSDictionary dictionaryWithContentsOfFile:kSharedConfigPath];
         configPublishOK = configPublishOK && ci_rrsConfigHasPortableIdentity(publishedConfig);
+        NSString *activeToken = [restoredCM stringForKey:@"_ci_lic_tok"];
+        if (!activeToken.length) configPublishOK = NO;
         for (NSString *identityKey in @[ @"UniqueDeviceID", @"SerialNumber", @"ProductType" ]) {
             if (![[restoredCM objectForKey:identityKey] isEqual:publishedConfig[identityKey]])
                 configPublishOK = NO;
@@ -12675,7 +12868,7 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
                         @"%lu app: %@\n"
                         @"%lu file (%@) đã copy\n"
                         @"%lu file config được khôi phục\n\n"
-                        @"Mở app target để vào lại account cũ.",
+                        @"Đã đặt dữ liệu và lệnh replay keychain. Mở app target để kiểm tra tài khoản cũ; trạng thái đăng nhập chỉ xác nhận được sau lần mở này.",
                         (unsigned long)restoredApps,
                         names,
                         (unsigned long)filesCopied,
@@ -12884,14 +13077,13 @@ static UIViewController *ci_topVC(UIViewController *root) {
             else [[CILicenseManager shared] writeTweakToken];
         }];
     } else {
-        // No cached session (e.g. fresh install). Show Login, but first try a
-        // DEVICE-LOGIN by hardware UDID: if this physical device already has a
-        // valid key bound, go straight in without re-typing the key.
+        // Không có phiên hợp lệ: mở Login. Chỉ thử lại nếu máy đã lưu key.
         self.window.rootViewController = [self buildLoginNav];
         [self.window makeKeyAndVisible];
-        [[CILicenseManager shared] recheckWithCompletion:^(BOOL ok, NSString *st) {
-            if (ok) { [self showMain]; [[CILicenseManager shared] writeTweakToken]; }
-        }];
+        if ([[CILicenseManager shared] storedKey].length)
+            [[CILicenseManager shared] recheckWithCompletion:^(BOOL ok, NSString *st) {
+                if (ok) { [self showMain]; [[CILicenseManager shared] writeTweakToken]; }
+            }];
     }
     return YES;
 }

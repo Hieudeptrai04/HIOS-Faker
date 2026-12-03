@@ -2156,16 +2156,17 @@ static void ci_restoreKeychainIfFlagged(void) {
     dbglog("Keychain.restore(sync) %s input=%d keychain=%d ackRequired=%d ackOK=%d applied=%d/%d failed=%d last=%d committed=%d bid=%s\n",
            g_procname, (int)inputOK, (int)keychainOK, (int)ackRequired, (int)ackOK,
            applied, total, failed, (int)lastError, (int)committed, [bid UTF8String]);
-    if (!keychainOK && primaryTransaction && txnKey.length &&
-        ![[ud stringForKey:@"_ci_kc_retry_txn"] isEqualToString:txnKey]) {
-        // Fail closed once so this first launch cannot rewrite restored databases
-        // as logged-out after a partial add. The next launch retries this txn.
-        [ud setObject:txnKey forKey:@"_ci_kc_retry_txn"];
+    if (!committed && primaryTransaction) {
+        // Không cho app ghi trạng thái đăng xuất đè lên database vừa restore.
+        // Giữ transaction để mỗi lần mở lại đều thử replay; chỉ mở app sau khi
+        // keychain và marker one-shot cùng được xác nhận.
+        NSString *retryKey = txnKey ?: @"invalid_restore_transaction";
+        [ud setObject:retryKey forKey:@"_ci_kc_retry_txn"];
         BOOL armed = [ud synchronize] &&
-                     [[ud stringForKey:@"_ci_kc_retry_txn"] isEqualToString:txnKey];
+                     [[ud stringForKey:@"_ci_kc_retry_txn"] isEqualToString:retryKey];
         dbglog("Keychain.restore FAIL-CLOSED %s armed=%d err=%d applied=%d/%d\n",
                g_procname, (int)armed, (int)lastError, applied, total);
-        if (armed) _exit(0);
+        _exit(0);
     }
     } // @autoreleasepool
 }
@@ -3892,24 +3893,18 @@ static void ci_runOneShotIfDue(void) {
     dbglog("oneShot %s bid=%s Gc=%s Gs=%s Ga=%s due=%d\n", g_procname, bid.UTF8String,
            Gc.UTF8String, Gs.length ? Gs.UTF8String : "-", Ga.length ? Ga.UTF8String : "-", (int)due);
 
-    // 0.5.8 fix (fork audit Tweak.xm C1): UDID-change FALLBACK trigger. When
-    // the user bypasses the stamped Change Device flow — or the deadline
-    // expired — the regular "due" gate stays closed and old account's device-id
-    // keychain entries leak to Zalo on this launch → cross-account correlation
-    // → ban in 3h. Fallback: if config UniqueDeviceID differs from the one we
-    // last saw in THIS container, treat it as a fresh device and run the full
-    // wipe path exactly once per UDID transition.
+    // Fallback for a UDID transition in an already-stamped container. A missing
+    // baseline is NOT a transition: older installs and restored containers may
+    // lack .ci_last_udid while holding a valid login. The stamped Change Device
+    // path above remains the authoritative first wipe.
     if (!due) {
         NSString *curUDID = getConfigStr(@"UniqueDeviceID");
         NSString *lastUDID = ci_readTrim(ci_docPath(@".ci_last_udid"));
-        if (curUDID.length && ![curUDID isEqualToString:lastUDID ?: @""]) {
+        if (curUDID.length && lastUDID.length && ![curUDID isEqualToString:lastUDID]) {
             dbglog("oneShot %s FALLBACK udid changed last=%s cur=%s -> wipe\n",
                    g_procname,
                    lastUDID.length ? lastUDID.UTF8String : "-",
                    curUDID.UTF8String);
-            NSString *lastP = ci_docPath(@".ci_last_udid");
-            if (lastP) [curUDID writeToFile:lastP atomically:YES
-                                   encoding:NSUTF8StringEncoding error:nil];
             // Fall through to the wipe block below.
         } else {
             return;
@@ -3958,6 +3953,13 @@ static void ci_runOneShotIfDue(void) {
         }
         dbglog("oneShot Viber appgroup wiped=%d\n", agn);
     }
+    // Record the identity consumed by BOTH the stamped and fallback paths.
+    // Without this, the next cold launch sees an absent baseline and wipes a
+    // freshly registered account for a second time.
+    NSString *curUDID = getConfigStr(@"UniqueDeviceID");
+    NSString *lastP = ci_docPath(@".ci_last_udid");
+    if (curUDID.length && lastP)
+        [curUDID writeToFile:lastP atomically:YES encoding:NSUTF8StringEncoding error:nil];
     // CONSUME IMMEDIATELY — write the ack SYNCHRONOUSLY, right after the keychain+UD
     // wipe and BEFORE any async work. This makes the ".ci_gen==Gc && ack!=Gc" window
     // (the only state in which a captured .adbk could later re-trigger a wipe)
