@@ -55,7 +55,7 @@ jobs:
           set -euo pipefail
           DEPLOY_DIR="/var/jb/Library/MobileSubstrate/DynamicLibraries"
           cd tweak-mg
-          make package FINALPACKAGE=1 ARCHS=arm64
+          make package FINALPACKAGE=1 ARCHS="arm64 arm64e"
           DEB=$(ls packages/*.deb | head -1)
           rm -rf /tmp/mg-work
           mkdir -p /tmp/mg-work
@@ -84,7 +84,7 @@ jobs:
           set -euo pipefail
           DEPLOY_DIR="/var/jb/Library/MobileSubstrate/DynamicLibraries"
           cd tweak-ct
-          make package FINALPACKAGE=1 ARCHS=arm64
+          make package FINALPACKAGE=1 ARCHS="arm64 arm64e"
           DEB=$(ls packages/*.deb | head -1)
           rm -rf /tmp/ct-work
           mkdir -p /tmp/ct-work
@@ -108,7 +108,7 @@ jobs:
           echo ">>> STEP: Build host app <<<"
           set -euo pipefail
           cd app
-          make package FINALPACKAGE=1 ARCHS=arm64
+          make package FINALPACKAGE=1 ARCHS="arm64 arm64e"
           ls -lh packages/
 
       - name: Combine into single deb

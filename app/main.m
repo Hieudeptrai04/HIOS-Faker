@@ -71,7 +71,7 @@ static NSString *const kNotifyReload   = @"com.changeinfoios/ReloadPrefs";
 
 static int ci_run(const char *cmd); // defined below, forward decl for CIConfigManager.save shell-mirror
 
-static NSString *const kAppVersion = @"0.5.16-test";
+static NSString *const kAppVersion = @"0.5.17-test";
 static NSString *gLastRRSCreateFailure = nil;
 
 static NSString *CILocalConfigPath(void) {
@@ -10809,7 +10809,7 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
         // container stamps written during the wipe are identical.
         NSArray *allBids = [fullTargets valueForKey:@"bundleID"];
         long long counter = (long long)[[NSDate date] timeIntervalSince1970];
-        long long wipeDeadline = (long long)([[NSDate date] timeIntervalSince1970] + 7200);   // 2h one-shot window
+        long long wipeDeadline = (long long)([[NSDate date] timeIntervalSince1970] + 2592000);   // 30d one-shot window (was 2h: too short — a user who opened the target >2h after Change never got the keychain device-id wipe → the old Zalo device fingerprint survived → the new account correlated with the previous one → VNG ban. Verified on-device 0.5.16: oneShot "SKIP past wipe_deadline", 12 device-id items left in keychain. 30d still bounds a restored .adbk from re-wiping a saved login, but no longer breaks normal late-open usage.)
         unsigned char _gb[16]; arc4random_buf(_gb, sizeof(_gb));
         NSMutableString *wipeGen = [NSMutableString stringWithCapacity:32];
         for (int _i = 0; _i < 16; _i++) [wipeGen appendFormat:@"%02x", _gb[_i]];
@@ -10822,7 +10822,7 @@ static NSString *const kCIHudRingSpinKey  = @"ciSpinLayer";
             // captured by a .adbk), so a restored backup can never carry it and re-trigger.
             [cm setObject:wipeGen forKey:[@"wipe_gen_" stringByAppendingString:bid]];
         }
-        // v4.2.7: 2h one-shot deadline — a container restored AFTER this window can never
+        // v4.2.7 (window widened 2h→30d in 0.5.17): one-shot deadline — a container restored AFTER this window can never
         // look "due" again and wipe a saved login even if it lost the .ci_gen_ack. Stored
         // from the wipeDeadline VARIABLE (not inline) so the read-back can compare exactly.
         [cm setObject:[NSString stringWithFormat:@"%lld", wipeDeadline] forKey:@"wipe_deadline"];
